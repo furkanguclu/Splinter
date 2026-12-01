@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please **remove personal data** (your IP address, name, exact location) from logs.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Splinter version
+      placeholder: "output of `splinter --version`"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "e.g. Windows 11 24H2"
+  - type: input
+    id: isp
+    attributes:
+      label: Country and ISP (optional)
+      placeholder: "e.g. Turkey, Superonline"
+  - type: textarea
+    id: test
+    attributes:
+      label: Output of `splinter test`
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: splinter.log (last lines)
+      description: The log file is next to splinter.exe.
+      render: text

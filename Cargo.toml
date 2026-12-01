@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/splinter-core",
+    "crates/splinter-windivert",
+    "crates/splinter-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+authors = ["Splinter contributors"]
+repository = "https://github.com/furkanguclu/Splinter"
+
+[workspace.dependencies]
+splinter-core = { path = "crates/splinter-core" }
+splinter-windivert = { path = "crates/splinter-windivert" }
+log = "0.4"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

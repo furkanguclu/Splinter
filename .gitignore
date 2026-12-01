@@ -1,0 +1,18 @@
+# Build output
+/target
+/dist
+
+# WinDivert binaries are not committed (shipped in release zips only)
+*.dll
+*.sys
+
+# Local settings and logs written next to the exe
+splinter.toml
+splinter.log
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

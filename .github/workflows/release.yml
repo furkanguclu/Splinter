@@ -1,0 +1,52 @@
+name: Release
+
+# Push a tag like v0.2.0 to build and publish a release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  WINDIVERT_VERSION: "2.2.2"
+  # SHA-256 of the official WinDivert-2.2.2-A.zip
+  WINDIVERT_SHA256: "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release
+
+      - name: Download and verify WinDivert
+        shell: pwsh
+        run: |
+          $url = "https://github.com/basil00/WinDivert/releases/download/v$env:WINDIVERT_VERSION/WinDivert-$env:WINDIVERT_VERSION-A.zip"
+          Invoke-WebRequest $url -OutFile windivert.zip
+          $hash = (Get-FileHash windivert.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:WINDIVERT_SHA256) { throw "WinDivert checksum mismatch: $hash" }
+          Expand-Archive windivert.zip -DestinationPath windivert
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          $dir = "splinter-$ver-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          $wd = "windivert/WinDivert-$env:WINDIVERT_VERSION-A"
+          Copy-Item target/release/splinter.exe, "$wd/x64/WinDivert.dll", "$wd/x64/WinDivert64.sys" $dir
+          Copy-Item "$wd/LICENSE" "$dir/WinDivert-LICENSE.txt"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.md, CHANGELOG.md $dir
+          Compress-Archive $dir "$dir.zip"
+          (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            splinter-*.zip
+            splinter-*.zip.sha256
+          generate_release_notes: true

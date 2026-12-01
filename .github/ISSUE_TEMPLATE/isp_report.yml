@@ -1,0 +1,40 @@
+name: ISP report
+description: Tell us whether Splinter works with your internet provider
+labels: [isp-report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        These reports help us build presets for more countries. Do **not** include your IP address or name.
+  - type: input
+    id: country
+    attributes:
+      label: Country
+    validations:
+      required: true
+  - type: input
+    id: isp
+    attributes:
+      label: ISP (and connection type, e.g. fiber, mobile)
+    validations:
+      required: true
+  - type: dropdown
+    id: works
+    attributes:
+      label: Does Splinter work?
+      options:
+        - Yes, with the default settings
+        - Yes, after "Find the best settings"
+        - Partly
+        - No
+    validations:
+      required: true
+  - type: textarea
+    id: find
+    attributes:
+      label: Output of `splinter find --no-save`
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else (blocked sites that still do not open, games, Discord voice...)

@@ -1,0 +1,12 @@
+[package]
+name = "splinter-windivert"
+description = "Minimal runtime-loaded bindings to the WinDivert 2.x driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+libloading = "0.8"

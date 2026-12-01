@@ -1,0 +1,16 @@
+[package]
+name = "splinter-core"
+description = "Platform-independent packet parsing and DPI circumvention strategies for Splinter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+log.workspace = true
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+toml = "1"
