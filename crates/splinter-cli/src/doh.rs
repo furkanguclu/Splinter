@@ -1,7 +1,7 @@
 //! DNS-over-HTTPS client used to answer every DNS query of the system.
 
 use splinter_core::{dns, DnsRedirect};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ impl DohClient {
             .into();
         let mut fb: Vec<SocketAddr> = fallback.v4.map(SocketAddr::V4).into_iter().collect();
         fb.push(SocketAddr::from(([77, 88, 8, 1], 1253)));
+        // IPv6 fallback last: it only helps where IPv4 DNS is filtered.
+        fb.extend(fallback.v6.map(SocketAddr::V6));
         Self {
             agent,
             urls,
@@ -45,9 +47,18 @@ impl DohClient {
     }
 
     fn plain(&self, query: &[u8]) -> Option<Vec<u8>> {
-        let sock = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
-        sock.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
         for server in &self.fallback {
+            let bind: SocketAddr = if server.is_ipv6() {
+                (Ipv6Addr::UNSPECIFIED, 0).into()
+            } else {
+                (Ipv4Addr::UNSPECIFIED, 0).into()
+            };
+            let Ok(sock) = UdpSocket::bind(bind) else {
+                continue;
+            };
+            if sock.set_read_timeout(Some(Duration::from_secs(2))).is_err() {
+                continue;
+            }
             if sock.send_to(query, server).is_err() {
                 continue;
             }

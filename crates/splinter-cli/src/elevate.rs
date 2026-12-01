@@ -70,3 +70,40 @@ pub fn hide_own_console() {
         }
     }
 }
+
+/// Lets a second copy of the app ask the first one to show its window.
+pub struct ShowSignal(usize);
+
+impl ShowSignal {
+    /// Blocks until another copy of the app is started. Returns false if
+    /// there is nothing to wait on.
+    pub fn wait(&self) -> bool {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        if self.0 == 0 {
+            return false;
+        }
+        // SAFETY: the handle stays open for the life of the process.
+        unsafe { WaitForSingleObject(self.0 as HANDLE, u32::MAX) == 0 }
+    }
+}
+
+/// Claims the single-instance slot. Returns `None` if the app is already
+/// running in this session; that copy has then been asked to show itself.
+pub fn claim_instance() -> Option<ShowSignal> {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+    let name = wide(OsStr::new("Local\\SplinterAppShow"));
+    // SAFETY: NUL-terminated name; the handle is kept (first copy) or closed.
+    unsafe {
+        let h = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        if h.is_null() {
+            return Some(ShowSignal(0));
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            SetEvent(h);
+            CloseHandle(h);
+            return None;
+        }
+        Some(ShowSignal(h as usize))
+    }
+}

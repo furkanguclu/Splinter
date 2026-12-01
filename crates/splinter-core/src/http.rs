@@ -17,6 +17,12 @@ pub fn is_request(p: &[u8]) -> bool {
 
 /// Finds the value of the `Host` header. Returns its offset in `p` and the value.
 pub fn find_host(p: &[u8]) -> Option<(usize, &str)> {
+    find_host_header(p).map(|(_, off, h)| (off, h))
+}
+
+/// Like [`find_host`], but also returns the offset of the header name
+/// (the `H` of `Host:`).
+pub fn find_host_header(p: &[u8]) -> Option<(usize, usize, &str)> {
     let mut line_start = p.iter().position(|&b| b == b'\n')? + 1;
     while line_start < p.len() {
         let line_end = p[line_start..]
@@ -33,7 +39,9 @@ pub fn find_host(p: &[u8]) -> Option<(usize, &str)> {
             while end > start && (p[end - 1] == b'\r' || p[end - 1] == b' ') {
                 end -= 1;
             }
-            return std::str::from_utf8(&p[start..end]).ok().map(|h| (start, h));
+            return std::str::from_utf8(&p[start..end])
+                .ok()
+                .map(|h| (line_start, start, h));
         }
         if line == b"\r" || line.is_empty() {
             return None; // end of headers
@@ -61,6 +69,14 @@ mod tests {
         let (off, host) = find_host(req).unwrap();
         assert_eq!(host, "example.com");
         assert_eq!(&req[off..off + 11], b"example.com");
+    }
+
+    #[test]
+    fn host_header_offsets() {
+        let req = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        let (name, value, host) = find_host_header(req).unwrap();
+        assert_eq!(&req[name..name + 5], b"Host:");
+        assert_eq!(&req[value..value + host.len()], b"a.example");
     }
 
     #[test]

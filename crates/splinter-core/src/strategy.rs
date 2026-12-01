@@ -1,7 +1,341 @@
 //! Strategy configuration and built-in presets.
+//!
+//! A [`Strategy`] holds one *base* TCP desync profile (the flat fields) and an
+//! optional [`chain`](Strategy::chain) of [`ChainRule`]s. Like zapret's
+//! `--new` profiles, the first rule whose host/port/protocol conditions match
+//! a connection decides how that connection is desynced; connections that
+//! match no rule use the base profile.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::{SocketAddrV4, SocketAddrV6};
+use std::str::FromStr;
+
+/// Where to cut the first TLS/HTTP segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Marker {
+    /// Fixed byte offset from the start of the payload.
+    Abs(usize),
+    /// First byte of the host name (TLS SNI or HTTP `Host`).
+    Host,
+    /// Middle of the host name.
+    MidHost,
+    /// Byte after the end of the host name.
+    EndHost,
+    /// First byte of the second-level domain (`example` in `www.example.com`).
+    Sld,
+    /// Middle of the second-level domain.
+    MidSld,
+}
+
+/// A split position: a [`Marker`] plus a signed byte offset.
+///
+/// Text form (used in `splinter.toml` and on the command line): `2`, `host`,
+/// `midhost`, `endhost`, `sld`, `midsld`, optionally followed by `+N` or `-N`,
+/// e.g. `midsld+1`. `sni`, `midsni` and `endsni` are accepted as aliases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SplitPos {
+    pub marker: Marker,
+    pub offset: i32,
+}
+
+impl SplitPos {
+    pub const fn abs(n: usize) -> Self {
+        Self {
+            marker: Marker::Abs(n),
+            offset: 0,
+        }
+    }
+
+    pub const fn at(marker: Marker) -> Self {
+        Self { marker, offset: 0 }
+    }
+
+    /// Resolves the position inside a payload. `host` is the byte range of
+    /// the host name in the payload, if one was found. Returns `None` when
+    /// the marker needs a host name that is not there, or the result is not
+    /// strictly inside the payload.
+    pub fn resolve(&self, len: usize, host: Option<(usize, &str)>) -> Option<usize> {
+        let base = match self.marker {
+            Marker::Abs(n) => n,
+            m => {
+                let (start, name) = host?;
+                match m {
+                    Marker::Host => start,
+                    Marker::MidHost => start + name.len() / 2,
+                    Marker::EndHost => start + name.len(),
+                    Marker::Sld | Marker::MidSld => {
+                        let (s, l) = sld_range(name);
+                        if m == Marker::Sld {
+                            start + s
+                        } else {
+                            start + s + l / 2
+                        }
+                    }
+                    Marker::Abs(_) => unreachable!(),
+                }
+            }
+        };
+        let pos = i64::try_from(base).ok()? + i64::from(self.offset);
+        let pos = usize::try_from(pos).ok()?;
+        (pos > 0 && pos < len).then_some(pos)
+    }
+}
+
+/// Byte range (start, length) of the second-level domain inside `name`.
+/// For `www.example.com` that is `example`; for a bare `localhost` the whole name.
+fn sld_range(name: &str) -> (usize, usize) {
+    let name = name.trim_end_matches('.');
+    let labels: Vec<&str> = name.split('.').collect();
+    if labels.len() < 2 {
+        return (0, name.len());
+    }
+    let sld = labels[labels.len() - 2];
+    let start: usize = labels[..labels.len() - 2].iter().map(|l| l.len() + 1).sum();
+    (start, sld.len())
+}
+
+impl fmt::Display for SplitPos {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.marker {
+            Marker::Abs(n) => write!(f, "{n}")?,
+            Marker::Host => f.write_str("host")?,
+            Marker::MidHost => f.write_str("midhost")?,
+            Marker::EndHost => f.write_str("endhost")?,
+            Marker::Sld => f.write_str("sld")?,
+            Marker::MidSld => f.write_str("midsld")?,
+        }
+        match self.offset {
+            0 => Ok(()),
+            o if o > 0 => write!(f, "+{o}"),
+            o => write!(f, "{o}"),
+        }
+    }
+}
+
+impl FromStr for SplitPos {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let t = s.trim().to_ascii_lowercase();
+        let (head, offset) = match t.find(['+', '-']) {
+            Some(i) if i > 0 => {
+                let o: i32 = t[i..]
+                    .trim_start_matches('+')
+                    .parse()
+                    .map_err(|_| format!("bad offset in split position `{s}`"))?;
+                (&t[..i], o)
+            }
+            _ => (t.as_str(), 0),
+        };
+        let marker = match head {
+            "host" | "sni" => Marker::Host,
+            "midhost" | "midsni" => Marker::MidHost,
+            "endhost" | "endsni" => Marker::EndHost,
+            "sld" => Marker::Sld,
+            "midsld" => Marker::MidSld,
+            n => Marker::Abs(n.parse().map_err(|_| {
+                format!("unknown split position `{s}` (use a number, host, midhost, endhost, sld or midsld)")
+            })?),
+        };
+        Ok(SplitPos { marker, offset })
+    }
+}
+
+impl TryFrom<String> for SplitPos {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
+impl From<SplitPos> for String {
+    fn from(p: SplitPos) -> String {
+        p.to_string()
+    }
+}
+
+/// Extra ways to make decoy packets reach the DPI box but not the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fooling {
+    /// Wrong TCP checksum: the server's OS drops the decoy.
+    BadSum,
+    /// Sequence number far behind the window: the server ignores the decoy.
+    BadSeq,
+    /// No ACK flag: servers drop data segments without ACK.
+    NoAck,
+}
+
+impl FromStr for Fooling {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "badsum" | "bad-sum" => Ok(Fooling::BadSum),
+            "badseq" | "bad-seq" => Ok(Fooling::BadSeq),
+            "noack" | "no-ack" | "datanoack" => Ok(Fooling::NoAck),
+            _ => Err(format!(
+                "unknown fooling `{s}` (use badsum, badseq or noack)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Fooling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Fooling::BadSum => "badsum",
+            Fooling::BadSeq => "badseq",
+            Fooling::NoAck => "noack",
+        })
+    }
+}
+
+/// Application protocol of a TCP connection, for [`ChainRule`] matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum L7 {
+    Tls,
+    Http,
+}
+
+/// How the first TLS ClientHello / HTTP request of a connection is reshaped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Desync {
+    /// Split after this many bytes (0 = no split). Ignored if `split_pos` is set.
+    pub split_at: usize,
+    /// Split inside the host name instead of at `split_at`. Ignored if `split_pos` is set.
+    pub split_at_sni: bool,
+    /// Several split positions (zapret `multisplit`). Overrides the two above.
+    pub split_pos: Vec<SplitPos>,
+    /// Send the parts last-to-first (`disorder` / `multidisorder`).
+    pub reverse: bool,
+    /// TTL (hop limit) of decoy packets.
+    pub fake_ttl: Option<u8>,
+    /// Pick the decoy TTL per server: hops to the server (learned from its
+    /// SYN-ACK) minus this value. Falls back to `fake_ttl` while unknown.
+    pub auto_ttl: Option<u8>,
+    /// Extra decoy fooling methods.
+    pub fooling: Vec<Fooling>,
+    /// How many times each decoy is sent (0 and 1 both mean once).
+    pub fake_repeats: u8,
+    /// Precede every split part with a fooled decoy of the same size (zapret `fakedsplit`).
+    pub fake_split: bool,
+    /// HTTP: write the header name as `hoSt:` instead of `Host:`.
+    pub host_case: bool,
+    /// HTTP: mix the case of the host name (`ExAmPlE.cOm`).
+    pub host_mix: bool,
+}
+
+impl Default for Desync {
+    fn default() -> Self {
+        Self {
+            split_at: 0,
+            split_at_sni: false,
+            split_pos: Vec::new(),
+            reverse: false,
+            fake_ttl: None,
+            auto_ttl: None,
+            fooling: Vec::new(),
+            fake_repeats: 1,
+            fake_split: false,
+            host_case: false,
+            host_mix: false,
+        }
+    }
+}
+
+impl Desync {
+    /// True if decoy packets are sent.
+    pub fn sends_decoys(&self) -> bool {
+        self.fake_ttl.is_some() || self.auto_ttl.is_some() || !self.fooling.is_empty()
+    }
+
+    /// True if the payload is split at all.
+    pub fn splits(&self) -> bool {
+        !self.split_pos.is_empty() || self.split_at > 0 || self.split_at_sni
+    }
+
+    /// True if this profile changes anything.
+    pub fn active(&self) -> bool {
+        self.splits() || self.sends_decoys() || self.host_case || self.host_mix
+    }
+
+    /// Byte offsets where a payload of `len` bytes is cut, strictly inside
+    /// it, ascending and unique. `host` is the host name and its offset.
+    pub fn cut_points(&self, len: usize, host: Option<(usize, &str)>) -> Vec<usize> {
+        let mut v: Vec<usize> = if !self.split_pos.is_empty() {
+            self.split_pos
+                .iter()
+                .filter_map(|p| p.resolve(len, host))
+                .collect()
+        } else if self.split_at_sni {
+            // Inside the host name, else at the fixed offset.
+            SplitPos::at(Marker::MidHost)
+                .resolve(len, host)
+                .or_else(|| SplitPos::abs(self.split_at).resolve(len, host))
+                .into_iter()
+                .collect()
+        } else {
+            SplitPos::abs(self.split_at)
+                .resolve(len, host)
+                .into_iter()
+                .collect()
+        };
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+/// One link of a strategy chain: a desync profile for matching connections.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChainRule {
+    /// Free-form label shown in logs.
+    pub name: String,
+    /// Host names (suffix match: `discord.com` also matches `cdn.discord.com`).
+    /// Empty: any host.
+    pub hosts: Vec<String>,
+    /// Destination TCP ports. Empty: any port the strategy handles.
+    pub ports: Vec<u16>,
+    /// `tls` and/or `http`. Empty: both.
+    pub protocols: Vec<L7>,
+    /// What to do with matching connections.
+    pub desync: Desync,
+}
+
+/// True if `host` is `pattern` or a subdomain of it (case-insensitive).
+pub fn host_matches(host: &str, pattern: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let pattern = pattern.trim_start_matches("*.").trim_end_matches('.');
+    if pattern.is_empty() {
+        return false;
+    }
+    if host.len() == pattern.len() {
+        return host.eq_ignore_ascii_case(pattern);
+    }
+    host.len() > pattern.len()
+        && host.as_bytes()[host.len() - pattern.len() - 1] == b'.'
+        && host[host.len() - pattern.len()..].eq_ignore_ascii_case(pattern)
+}
+
+impl ChainRule {
+    pub fn matches(&self, proto: L7, port: u16, host: Option<&str>) -> bool {
+        if !self.protocols.is_empty() && !self.protocols.contains(&proto) {
+            return false;
+        }
+        if !self.ports.is_empty() && !self.ports.contains(&port) {
+            return false;
+        }
+        if self.hosts.is_empty() {
+            return true;
+        }
+        host.is_some_and(|h| self.hosts.iter().any(|p| host_matches(h, p)))
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +368,23 @@ pub struct Strategy {
     pub fake_ttl: Option<u8>,
     /// Host name used in decoy requests.
     pub fake_host: String,
+    /// Several split positions (zapret `multisplit`), e.g. `["1", "midsld"]`.
+    /// Overrides `split_at` / `split_at_sni`.
+    pub split_pos: Vec<SplitPos>,
+    /// Decoy TTL = hops to the server minus this value (zapret `autottl`).
+    pub auto_ttl: Option<u8>,
+    /// Extra decoy fooling: `badsum`, `badseq`, `noack`.
+    pub fooling: Vec<Fooling>,
+    /// Send each decoy this many times.
+    pub fake_repeats: u8,
+    /// Precede every split part with a decoy of the same size (zapret `fakedsplit`).
+    pub fake_split: bool,
+    /// HTTP: `hoSt:` header name.
+    pub host_case: bool,
+    /// HTTP: mixed-case host name.
+    pub host_mix: bool,
+    /// Extra TCP ports treated like 443 (TLS). Ports of chain rules are added automatically.
+    pub extra_tls_ports: Vec<u16>,
     /// Drop QUIC (HTTP/3) Initial packets so browsers fall back to TCP.
     pub block_quic: bool,
     /// Send a low-TTL decoy before QUIC Initial packets and Discord voice
@@ -43,6 +394,9 @@ pub struct Strategy {
     /// DNS-over-HTTPS resolvers (tried in order). When set, every DNS query
     /// of the system is answered over HTTPS; `dns` is only used as fallback.
     pub doh: Vec<String>,
+    /// Per-host / per-port desync profiles, checked in order before the base
+    /// profile (the flat fields above).
+    pub chain: Vec<ChainRule>,
 }
 
 impl Default for Strategy {
@@ -55,10 +409,19 @@ impl Default for Strategy {
             reverse: false,
             fake_ttl: None,
             fake_host: "www.w3.org".to_string(),
+            split_pos: Vec::new(),
+            auto_ttl: None,
+            fooling: Vec::new(),
+            fake_repeats: 1,
+            fake_split: false,
+            host_case: false,
+            host_mix: false,
+            extra_tls_ports: Vec::new(),
             block_quic: false,
             udp_fake: false,
             dns: DnsRedirect::default(),
             doh: Vec::new(),
+            chain: Vec::new(),
         }
     }
 }
@@ -77,12 +440,16 @@ pub fn yandex_dns_1253() -> DnsRedirect {
 }
 
 /// Default DoH resolvers. IP-literal URLs need no bootstrap DNS and send no
-/// SNI, so they cannot be blocked by name. Three independent operators.
+/// SNI, so they cannot be blocked by name. Three independent operators over
+/// IPv4, then Cloudflare and Google over IPv6 (used when IPv4 ones fail, e.g.
+/// on IPv6-only or IPv4-filtered networks).
 pub fn default_doh() -> Vec<String> {
     [
         "https://1.1.1.1/dns-query",
         "https://8.8.8.8/dns-query",
         "https://9.9.9.9/dns-query",
+        "https://[2606:4700:4700::1111]/dns-query",
+        "https://[2001:4860:4860::8888]/dns-query",
     ]
     .into_iter()
     .map(String::from)
@@ -106,6 +473,22 @@ pub const PRESETS: &[PresetInfo] = &[
     PresetInfo {
         name: "turkey-plaindns",
         summary: "Like turkey but plain DNS redirect to 77.88.8.8:1253 instead of DoH",
+    },
+    PresetInfo {
+        name: "multidisorder",
+        summary: "Split at byte 1 and in the middle of the domain, parts sent last-to-first, no decoys",
+    },
+    PresetInfo {
+        name: "fake-badseq",
+        summary: "2-byte reverse split + decoys with a wrong sequence number (no TTL tuning needed)",
+    },
+    PresetInfo {
+        name: "autottl",
+        summary: "2-byte reverse split + decoys whose TTL is picked per server from its hop count",
+    },
+    PresetInfo {
+        name: "chain",
+        summary: "turkey for most sites, heavier fake + multidisorder chain for Discord and Roblox (experimental)",
     },
     PresetInfo {
         name: "dns-only",
@@ -134,6 +517,49 @@ impl Strategy {
                 fake_ttl: None,
                 ..turkey
             }),
+            "multidisorder" => Some(Strategy {
+                split_at: 0,
+                split_pos: vec![SplitPos::abs(1), SplitPos::at(Marker::MidSld)],
+                fake_ttl: None,
+                ..turkey
+            }),
+            "fake-badseq" => Some(Strategy {
+                fake_ttl: None,
+                fooling: vec![Fooling::BadSeq],
+                ..turkey
+            }),
+            "autottl" => Some(Strategy {
+                auto_ttl: Some(1),
+                ..turkey
+            }),
+            "chain" => Some(Strategy {
+                chain: vec![ChainRule {
+                    name: "discord-roblox".into(),
+                    hosts: [
+                        "discord.com",
+                        "discord.gg",
+                        "discordapp.com",
+                        "discordapp.net",
+                        "discord.media",
+                        "roblox.com",
+                        "rbxcdn.com",
+                    ]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+                    ports: Vec::new(),
+                    protocols: vec![L7::Tls],
+                    desync: Desync {
+                        split_pos: vec![SplitPos::abs(1), SplitPos::at(Marker::MidSld)],
+                        reverse: true,
+                        fake_ttl: Some(5),
+                        fooling: vec![Fooling::BadSeq],
+                        fake_repeats: 2,
+                        ..Desync::default()
+                    },
+                }],
+                ..turkey
+            }),
             "dns-only" => Some(Strategy {
                 https: false,
                 http: false,
@@ -152,13 +578,60 @@ impl Strategy {
 
     /// True if UDP decoys will actually be sent.
     pub fn udp_fake_enabled(&self) -> bool {
-        self.udp_fake && self.fake_ttl.is_some()
+        self.udp_fake && (self.fake_ttl.is_some() || self.auto_ttl.is_some())
+    }
+
+    /// The base desync profile (used for connections no chain rule matches).
+    pub fn desync(&self) -> Desync {
+        Desync {
+            split_at: self.split_at,
+            split_at_sni: self.split_at_sni,
+            split_pos: self.split_pos.clone(),
+            reverse: self.reverse,
+            fake_ttl: self.fake_ttl,
+            auto_ttl: self.auto_ttl,
+            fooling: self.fooling.clone(),
+            fake_repeats: self.fake_repeats,
+            fake_split: self.fake_split,
+            host_case: self.host_case,
+            host_mix: self.host_mix,
+        }
+    }
+
+    /// Profiles that can apply: the base one and every chain rule's.
+    fn all_desyncs(&self) -> impl Iterator<Item = Desync> + '_ {
+        std::iter::once(self.desync()).chain(self.chain.iter().map(|r| r.desync.clone()))
     }
 
     /// True if any TCP manipulation is active.
     pub fn tcp_enabled(&self) -> bool {
-        (self.https || self.http)
-            && (self.split_at > 0 || self.split_at_sni || self.fake_ttl.is_some())
+        (self.https || self.http) && self.all_desyncs().any(|d| d.active())
+    }
+
+    /// True if any profile learns hop counts from SYN-ACKs.
+    pub fn needs_syn_ack(&self) -> bool {
+        self.tcp_enabled() && self.all_desyncs().any(|d| d.auto_ttl.is_some())
+    }
+
+    /// TCP ports on which TLS ClientHellos are handled: 443, `extra_tls_ports`
+    /// and the ports of chain rules (except 80), sorted and deduplicated.
+    pub fn tls_ports(&self) -> Vec<u16> {
+        let mut v = vec![443];
+        v.extend(&self.extra_tls_ports);
+        v.extend(self.chain.iter().flat_map(|r| r.ports.iter().copied()));
+        v.retain(|&p| p != 80 && p != 0);
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// The desync profile for one connection: the first matching chain
+    /// rule, else the base profile. Returns the rule name too ("" for base).
+    pub fn desync_for(&self, proto: L7, port: u16, host: Option<&str>) -> (Desync, &str) {
+        match self.chain.iter().find(|r| r.matches(proto, port, host)) {
+            Some(r) => (r.desync.clone(), r.name.as_str()),
+            None => (self.desync(), ""),
+        }
     }
 }
 
@@ -184,7 +657,146 @@ mod tests {
         assert_eq!(s.dns.v6.unwrap().to_string(), "[2a02:6b8::feed:ff]:1253");
         assert!(!s.block_quic);
         assert!(s.udp_fake_enabled());
-        assert_eq!(s.doh.len(), 3);
+        assert_eq!(s.doh.len(), 5);
+        assert!(s.doh[3].contains("2606:4700"), "IPv6 DoH after IPv4 ones");
+    }
+
+    #[test]
+    fn split_pos_text_form() {
+        for (text, want) in [
+            ("2", SplitPos::abs(2)),
+            ("host", SplitPos::at(Marker::Host)),
+            ("sni", SplitPos::at(Marker::Host)),
+            ("midsni", SplitPos::at(Marker::MidHost)),
+            ("EndHost", SplitPos::at(Marker::EndHost)),
+            ("sld", SplitPos::at(Marker::Sld)),
+            (
+                "midsld+1",
+                SplitPos {
+                    marker: Marker::MidSld,
+                    offset: 1,
+                },
+            ),
+            (
+                "endhost-2",
+                SplitPos {
+                    marker: Marker::EndHost,
+                    offset: -2,
+                },
+            ),
+        ] {
+            let p: SplitPos = text.parse().unwrap();
+            assert_eq!(p, want, "{text}");
+            assert_eq!(p.to_string().parse::<SplitPos>().unwrap(), p);
+        }
+        assert!("nope".parse::<SplitPos>().is_err());
+        assert!("midsld+x".parse::<SplitPos>().is_err());
+        assert!("-1".parse::<SplitPos>().is_err());
+    }
+
+    #[test]
+    fn split_pos_resolution() {
+        // "....www.example.com...." with the name at offset 4.
+        let host = Some((4usize, "www.example.com"));
+        let len = 40;
+        let r = |t: &str| t.parse::<SplitPos>().unwrap().resolve(len, host);
+        assert_eq!(r("2"), Some(2));
+        assert_eq!(r("host"), Some(4));
+        assert_eq!(r("midhost"), Some(4 + 7));
+        assert_eq!(r("endhost"), Some(4 + 15));
+        assert_eq!(r("sld"), Some(4 + 4));
+        assert_eq!(r("midsld"), Some(4 + 4 + 3));
+        assert_eq!(r("midsld+1"), Some(4 + 4 + 4));
+        assert_eq!(r("0"), None, "split at 0 is no split");
+        assert_eq!(r("40"), None, "split at the end is no split");
+        assert_eq!(SplitPos::at(Marker::Host).resolve(len, None), None);
+        assert_eq!(sld_range("localhost"), (0, 9));
+        assert_eq!(sld_range("discord.com"), (0, 7));
+        assert_eq!(sld_range("a.b.discord.com."), (4, 7));
+    }
+
+    #[test]
+    fn fooling_parse() {
+        assert_eq!("badseq".parse::<Fooling>().unwrap(), Fooling::BadSeq);
+        assert_eq!("BADSUM".parse::<Fooling>().unwrap(), Fooling::BadSum);
+        assert_eq!("datanoack".parse::<Fooling>().unwrap(), Fooling::NoAck);
+        assert!("md5".parse::<Fooling>().is_err());
+    }
+
+    #[test]
+    fn host_matching() {
+        assert!(host_matches("discord.com", "discord.com"));
+        assert!(host_matches("cdn.Discord.com", "discord.com"));
+        assert!(host_matches("a.discord.com", "*.discord.com"));
+        assert!(!host_matches("notdiscord.com", "discord.com"));
+        assert!(!host_matches("discord.com.evil", "discord.com"));
+        assert!(!host_matches("discord.com", ""));
+    }
+
+    #[test]
+    fn chain_selects_first_matching_rule() {
+        let s = Strategy::preset("chain").unwrap();
+        let (d, name) = s.desync_for(L7::Tls, 443, Some("gateway.discord.gg"));
+        assert_eq!(name, "discord-roblox");
+        assert_eq!(d.fooling, vec![Fooling::BadSeq]);
+        let (d, name) = s.desync_for(L7::Tls, 443, Some("example.com"));
+        assert_eq!(name, "");
+        assert_eq!(d, s.desync());
+        // Rule is TLS-only.
+        assert_eq!(s.desync_for(L7::Http, 80, Some("discord.com")).1, "");
+        // No host: a rule with hosts never matches.
+        assert_eq!(s.desync_for(L7::Tls, 443, None).1, "");
+    }
+
+    #[test]
+    fn tcp_enabled_by_chain_only() {
+        let s = Strategy {
+            chain: vec![ChainRule {
+                ports: vec![8443, 80],
+                desync: Desync {
+                    split_at: 1,
+                    ..Desync::default()
+                },
+                ..ChainRule::default()
+            }],
+            ..Strategy::default()
+        };
+        assert!(s.tcp_enabled());
+        assert!(!s.needs_syn_ack());
+        assert_eq!(s.tls_ports(), vec![443, 8443]);
+        assert!(!Strategy::default().tcp_enabled());
+        assert!(Strategy::preset("autottl").unwrap().needs_syn_ack());
+    }
+
+    #[test]
+    fn desync_cut_points() {
+        let host = Some((10usize, "www.example.com"));
+        let d = Desync {
+            split_at: 2,
+            split_at_sni: true,
+            ..Desync::default()
+        };
+        assert_eq!(d.cut_points(50, host), vec![10 + 7]);
+        assert_eq!(d.cut_points(50, None), vec![2], "falls back to split_at");
+        let d = Desync {
+            split_at: 2,
+            split_pos: vec![
+                SplitPos::at(Marker::MidSld),
+                SplitPos::abs(1),
+                SplitPos::abs(1),
+                SplitPos::abs(99),
+            ],
+            ..Desync::default()
+        };
+        assert_eq!(d.cut_points(50, host), vec![1, 10 + 4 + 3]);
+        assert_eq!(d.cut_points(50, None), vec![1]);
+        assert!(Desync::default().cut_points(50, host).is_empty());
+        assert!(!Desync::default().active());
+        assert!(Desync {
+            fooling: vec![Fooling::BadSum],
+            ..Desync::default()
+        }
+        .sends_decoys());
     }
 
     #[test]
@@ -194,6 +806,19 @@ mod tests {
         assert!(text.contains("77.88.8.8:1253"), "{text}");
         let back: Strategy = toml::from_str(&text).unwrap();
         assert_eq!(back, s);
+        // Chains and new fields survive a roundtrip too.
+        let c = Strategy::preset("chain").unwrap();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("midsld"), "{text}");
+        assert!(text.contains("badseq"), "{text}");
+        assert_eq!(toml::from_str::<Strategy>(&text).unwrap(), c);
+        let hand: Strategy = toml::from_str(
+            "split_pos = [\"1\", \"midsld+1\"]\nfooling = [\"badsum\"]\n\n[[chain]]\nhosts = [\"x.com\"]\n[chain.desync]\nsplit_at = 3\n",
+        )
+        .unwrap();
+        assert_eq!(hand.split_pos.len(), 2);
+        assert_eq!(hand.chain[0].desync.split_at, 3);
+        assert_eq!(hand.chain[0].desync.fake_repeats, 1);
         // Missing fields fall back to defaults.
         let partial: Strategy = toml::from_str("split_at = 3").unwrap();
         assert_eq!(partial.split_at, 3);

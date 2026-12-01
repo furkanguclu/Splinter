@@ -27,11 +27,24 @@ fn outside(field: &str, ranges: &[(&str, &str)]) -> String {
 }
 
 fn public_destination() -> String {
+    public("Dst")
+}
+
+/// `side` is `Dst` or `Src`.
+fn public(side: &str) -> String {
     format!(
         "((ip and {}) or (ipv6 and {}))",
-        outside("ip.DstAddr", PRIVATE_V4),
-        outside("ipv6.DstAddr", PRIVATE_V6)
+        outside(&format!("ip.{side}Addr"), PRIVATE_V4),
+        outside(&format!("ipv6.{side}Addr"), PRIVATE_V6)
     )
+}
+
+fn port_list(field: &str, ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(|p| format!("{field} == {p}"))
+        .collect::<Vec<_>>()
+        .join(" or ")
 }
 
 fn tcp_part(s: &Strategy) -> Option<String> {
@@ -41,11 +54,11 @@ fn tcp_part(s: &Strategy) -> Option<String> {
     let mut ports = Vec::new();
     let mut payload = Vec::new();
     if s.https {
-        ports.push("tcp.DstPort == 443");
+        ports.push(port_list("tcp.DstPort", &s.tls_ports()));
         payload.push("(tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03)".to_string());
     }
     if s.http {
-        ports.push("tcp.DstPort == 80");
+        ports.push("tcp.DstPort == 80".to_string());
         // First four bytes of common HTTP methods, big endian.
         for word in [
             b"GET ", b"POST", b"HEAD", b"PUT ", b"OPTI", b"DELE", b"PATC", b"CONN",
@@ -56,12 +69,28 @@ fn tcp_part(s: &Strategy) -> Option<String> {
             ));
         }
     }
-    Some(format!(
+    let mut out = format!(
         "(outbound and tcp and ({}) and tcp.PayloadLength > 0 and {} and ({}))",
         ports.join(" or "),
         public_destination(),
         payload.join(" or ")
-    ))
+    );
+    if s.needs_syn_ack() {
+        // SYN-ACKs from servers, to learn their hop count (auto TTL).
+        let mut src = Vec::new();
+        if s.https {
+            src.extend(s.tls_ports());
+        }
+        if s.http {
+            src.push(80);
+        }
+        out.push_str(&format!(
+            " or (inbound and tcp and tcp.Syn and tcp.Ack and ({}) and {})",
+            port_list("tcp.SrcPort", &src),
+            public("Src")
+        ));
+    }
+    Some(out)
 }
 
 fn dns_part(s: &Strategy) -> Option<String> {
@@ -198,6 +227,25 @@ mod tests {
         let f = main_filter(&Strategy::preset("dns-only").unwrap()).unwrap();
         assert!(balanced(&f));
         assert!(!f.contains("tcp"));
+    }
+
+    #[test]
+    fn auto_ttl_catches_syn_acks() {
+        let f = main_filter(&Strategy::preset("autottl").unwrap()).unwrap();
+        assert!(balanced(&f), "{f}");
+        assert!(f.contains("inbound and tcp and tcp.Syn and tcp.Ack"));
+        assert!(f.contains("ip.SrcAddr < 10.0.0.0"));
+        let f = main_filter(&Strategy::preset("turkey").unwrap()).unwrap();
+        assert!(!f.contains("tcp.Syn"));
+    }
+
+    #[test]
+    fn chain_ports_in_filter() {
+        let mut s = Strategy::preset("chain").unwrap();
+        s.chain[0].ports = vec![443, 2053];
+        let f = main_filter(&s).unwrap();
+        assert!(balanced(&f), "{f}");
+        assert!(f.contains("tcp.DstPort == 443 or tcp.DstPort == 2053"));
     }
 
     #[test]

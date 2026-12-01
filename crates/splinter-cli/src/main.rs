@@ -1,5 +1,7 @@
 //! `splinter`: command line interface, Windows service and GUI in one exe.
 
+#[cfg(windows)]
+mod autostart;
 mod config;
 mod doh;
 #[cfg(windows)]
@@ -7,15 +9,19 @@ mod elevate;
 mod find;
 #[cfg(windows)]
 mod gui;
+#[cfg(windows)]
+mod i18n;
+mod netwatch;
 mod runtime;
 #[cfg(windows)]
 mod service;
+mod settings;
 
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use splinter_core::filter;
 use splinter_core::probe::ProbeConfig;
-use splinter_core::strategy::PRESETS;
+use splinter_core::strategy::{Fooling, SplitPos, PRESETS};
 use splinter_core::Strategy;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::process::ExitCode;
@@ -62,10 +68,23 @@ enum Command {
     /// List built-in presets.
     Presets,
     /// Open the app (same as starting without arguments).
-    Gui,
+    Gui(GuiArgs),
+    /// List the networks Splinter has saved settings for.
+    Networks {
+        /// Forget all saved networks (Splinter searches again on each one).
+        #[arg(long)]
+        forget: bool,
+    },
     /// Internal: entry point used by the Windows service.
     #[command(hide = true)]
     ServiceRun,
+}
+
+#[derive(Args, Default)]
+struct GuiArgs {
+    /// Start hidden in the tray (used when starting with Windows).
+    #[arg(long)]
+    tray: bool,
 }
 
 #[derive(Args, Default)]
@@ -82,9 +101,38 @@ struct RunArgs {
     #[arg(long)]
     split_sni: bool,
 
+    /// Split at several positions (multisplit), e.g. `1,midsld` or `host,midhost+1`.
+    /// Positions: a number, host, midhost, endhost, sld, midsld, each with optional +N/-N.
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    split_pos: Vec<SplitPos>,
+
     /// Send split parts in normal order instead of reversed.
     #[arg(long)]
     no_reverse: bool,
+
+    /// Decoy TTL = hops to the server minus DELTA (learned per server).
+    #[arg(long, value_name = "DELTA")]
+    auto_ttl: Option<u8>,
+
+    /// Extra decoy fooling: badseq, badsum, noack (comma separated).
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    fooling: Vec<Fooling>,
+
+    /// Send every decoy N times.
+    #[arg(long, value_name = "N")]
+    fake_repeats: Option<u8>,
+
+    /// Send a decoy of the same size before every split part (fakedsplit).
+    #[arg(long)]
+    fake_split: bool,
+
+    /// HTTP: write the header as `hoSt:`.
+    #[arg(long)]
+    host_case: bool,
+
+    /// HTTP: mix the case of the host name.
+    #[arg(long)]
+    host_mix: bool,
 
     /// Send a decoy request with this TTL before the real one.
     #[arg(long, value_name = "TTL", conflicts_with = "no_fake")]
@@ -146,6 +194,9 @@ struct TestArgs {
     /// Seconds to wait for each site.
     #[arg(long, default_value_t = 5)]
     timeout: u64,
+    /// Test over IPv6 (AAAA records) instead of IPv4.
+    #[arg(short = '6', long)]
+    ipv6: bool,
 }
 
 #[derive(Args)]
@@ -174,14 +225,38 @@ fn build_strategy(a: &RunArgs) -> Result<Strategy> {
     if a.split_sni {
         s.split_at_sni = true;
     }
+    if !a.split_pos.is_empty() {
+        s.split_pos = a.split_pos.clone();
+    }
     if a.no_reverse {
         s.reverse = false;
+    }
+    if a.auto_ttl.is_some() {
+        s.auto_ttl = a.auto_ttl;
+    }
+    if !a.fooling.is_empty() {
+        s.fooling = a.fooling.clone();
+    }
+    if let Some(n) = a.fake_repeats {
+        s.fake_repeats = n;
+    }
+    if a.fake_split {
+        s.fake_split = true;
+    }
+    if a.host_case {
+        s.host_case = true;
+    }
+    if a.host_mix {
+        s.host_mix = true;
     }
     if let Some(ttl) = a.fake_ttl {
         s.fake_ttl = Some(ttl);
     }
     if a.no_fake {
         s.fake_ttl = None;
+        s.auto_ttl = None;
+        s.fooling.clear();
+        s.fake_split = false;
     }
     if let Some(h) = &a.fake_host {
         s.fake_host = h.clone();
@@ -223,15 +298,43 @@ fn build_strategy(a: &RunArgs) -> Result<Strategy> {
 
 pub fn describe(s: &Strategy) -> String {
     let on_off = |b: bool| if b { "on" } else { "off" };
-    let split = if s.split_at_sni {
+    let d = s.desync();
+    let split = if !d.split_pos.is_empty() {
+        d.split_pos
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    } else if d.split_at_sni {
         "inside SNI".to_string()
     } else {
-        s.split_at.to_string()
+        d.split_at.to_string()
+    };
+    let mut decoy = match (d.auto_ttl, d.fake_ttl) {
+        (Some(delta), Some(t)) => format!("auto ttl -{delta} (else {t})"),
+        (Some(delta), None) => format!("auto ttl -{delta}"),
+        (None, Some(t)) => format!("ttl {t}"),
+        (None, None) if !d.fooling.is_empty() => "on".to_string(),
+        (None, None) => "off".to_string(),
+    };
+    if !d.fooling.is_empty() {
+        let f: Vec<String> = d.fooling.iter().map(|f| f.to_string()).collect();
+        decoy.push_str(&format!(" +{}", f.join("+")));
+    }
+    if d.fake_repeats > 1 {
+        decoy.push_str(&format!(" x{}", d.fake_repeats));
+    }
+    if d.fake_split {
+        decoy.push_str(" per-part");
+    }
+    let chain = if s.chain.is_empty() {
+        String::new()
+    } else {
+        format!(" chain={} rule(s)", s.chain.len())
     };
     format!(
-        "split={split} reverse={} decoy={} udp-decoy={} quic-block={} dns={}{}",
-        on_off(s.reverse),
-        s.fake_ttl.map_or("off".to_string(), |t| format!("ttl {t}")),
+        "split={split} reverse={} decoy={decoy} udp-decoy={} quic-block={} dns={}{}{chain}",
+        on_off(d.reverse),
         on_off(s.udp_fake_enabled()),
         on_off(s.block_quic),
         if s.doh.is_empty() {
@@ -280,13 +383,15 @@ fn cmd_run(args: RunArgs) -> Result<()> {
     log::info!("Running. Press Ctrl+C to stop.");
     let st = runner.wait();
     log::info!(
-        "Stopped. TLS: {}, HTTP: {}, QUIC: {}, Discord voice: {}, DNS redirected: {}, DNS via DoH: {}",
+        "Stopped. TLS: {}, HTTP: {}, QUIC: {}, Discord voice: {}, DNS redirected: {}, DNS via DoH: {}, chain rule matches: {}, auto TTL decoys: {}",
         st.tls_handled,
         st.http_handled,
         st.quic_handled,
         st.discord_voice_handled,
         st.dns_redirected,
-        st.dns_doh
+        st.dns_doh,
+        st.chain_matched,
+        st.auto_ttl_used
     );
     Ok(())
 }
@@ -299,11 +404,16 @@ fn cmd_test(args: TestArgs) -> Result<()> {
     };
     let cfg = ProbeConfig {
         timeout: std::time::Duration::from_secs(args.timeout),
+        ipv6: args.ipv6,
         ..Default::default()
     };
+    if args.ipv6 && !splinter_core::probe::has_ipv6() {
+        println!("This computer has no IPv6 internet route; IPv6 tests will fail.\n");
+    }
     println!(
-        "Testing {} sites (DNS via a clean resolver, TLS handshake on port 443)...\n",
-        sites.len()
+        "Testing {} sites over {} (DNS via a clean resolver, TLS handshake on port 443)...\n",
+        sites.len(),
+        if args.ipv6 { "IPv6" } else { "IPv4" }
     );
     let (controls, results) = find::test_sites(&sites, &cfg);
     find::print_results(&controls, &results);
@@ -317,7 +427,7 @@ fn cmd_find(args: FindArgs) -> Result<()> {
     } else {
         args.sites
     };
-    let base = Strategy::preset("turkey").expect("preset");
+    let base = config::load_or_default();
     let report = find::find(&base, &sites, &mut |p| match p {
         find::Progress::Resolving => println!("Resolving sites..."),
         find::Progress::Baseline => println!("Testing without Splinter..."),
@@ -334,8 +444,13 @@ fn cmd_find(args: FindArgs) -> Result<()> {
         Some((cand, ok)) => {
             println!("\nBest: {} ({ok}/{} open)\n  {}", cand.name, report.blocked.len(), describe(&cand.strategy));
             if !args.no_save {
-                let p = config::save(&cand.strategy, &format!("Found by `splinter find`: {}", cand.name))?;
+                let note = format!("Found by `splinter find`: {}", cand.name);
+                let p = config::save(&cand.strategy, &note)?;
                 println!("Saved to {}", p.display());
+                if let Some(net) = netwatch::current() {
+                    settings::save_profile(&net, &cand.strategy, &note)?;
+                    println!("Remembered for this network ({}).", net.label);
+                }
                 #[cfg(windows)]
                 if service::state() == service::State::Running {
                     service::stop()?;
@@ -365,6 +480,9 @@ fn cmd_service(cmd: &Command) -> Result<()> {
         }
         Command::Uninstall => {
             service::uninstall()?;
+            if let Err(e) = autostart::set(false) {
+                log::warn!("{e:#}");
+            }
             println!("Splinter service removed.");
         }
         Command::Start => {
@@ -413,7 +531,9 @@ fn main() -> ExitCode {
     init_logging(cli.verbose, to_file);
 
     let result = match cli.command {
-        None | Some(Command::Gui) => open_gui(),
+        None => open_gui(false),
+        Some(Command::Gui(args)) => open_gui(args.tray),
+        Some(Command::Networks { forget }) => cmd_networks(forget),
         Some(Command::Run(args)) => cmd_run(args),
         Some(Command::Test(args)) => cmd_test(args),
         Some(Command::Find(args)) => cmd_find(args),
@@ -436,13 +556,44 @@ fn main() -> ExitCode {
     }
 }
 
+fn cmd_networks(forget: bool) -> Result<()> {
+    if forget {
+        let n = settings::forget_profiles()?;
+        println!("Forgot {n} saved network(s).");
+        return Ok(());
+    }
+    let profiles = settings::load_profiles();
+    let here = netwatch::current();
+    if profiles.networks.is_empty() {
+        println!("No saved networks yet.");
+    }
+    for (key, p) in &profiles.networks {
+        let mark = if here.as_ref().is_some_and(|n| &n.key == key) {
+            "*"
+        } else {
+            " "
+        };
+        let name = if p.label.is_empty() { key } else { &p.label };
+        println!(
+            "{mark} {name}\n    {}\n    {}",
+            describe(&p.strategy),
+            p.note
+        );
+    }
+    match here {
+        Some(n) => println!("\nCurrent network: {} ({})", n.label, n.key),
+        None => println!("\nNo network connection right now."),
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
-fn open_gui() -> Result<()> {
-    gui::run()
+fn open_gui(tray: bool) -> Result<()> {
+    gui::run(tray)
 }
 
 #[cfg(not(windows))]
-fn open_gui() -> Result<()> {
+fn open_gui(_tray: bool) -> Result<()> {
     use clap::CommandFactory;
     Cli::command().print_help()?;
     Ok(())
@@ -511,6 +662,39 @@ mod tests {
         let s = build_strategy(&args(&["--preset", "turkey", "--no-doh"])).unwrap();
         assert!(s.doh.is_empty() && s.dns.enabled());
         assert!(build_strategy(&args(&["--preset", "nope"])).is_err());
+    }
+
+    #[test]
+    fn new_technique_flags() {
+        let s = build_strategy(&args(&[
+            "--preset",
+            "turkey",
+            "--split-pos",
+            "1,midsld+1",
+            "--auto-ttl",
+            "2",
+            "--fooling",
+            "badseq,badsum",
+            "--fake-repeats",
+            "3",
+            "--fake-split",
+            "--host-case",
+            "--host-mix",
+        ]))
+        .unwrap();
+        assert_eq!(s.split_pos.len(), 2);
+        assert_eq!(s.split_pos[1].to_string(), "midsld+1");
+        assert_eq!(s.auto_ttl, Some(2));
+        assert_eq!(s.fooling, vec![Fooling::BadSeq, Fooling::BadSum]);
+        assert_eq!(s.fake_repeats, 3);
+        assert!(s.fake_split && s.host_case && s.host_mix);
+        assert!(describe(&s).contains("split=1,midsld+1"));
+        let s = build_strategy(&args(&["--preset", "chain", "--no-fake"])).unwrap();
+        assert!(!s.desync().sends_decoys());
+        assert!(describe(&Strategy::preset("chain").unwrap()).contains("chain=1"));
+        assert!(Cli::try_parse_from(["splinter", "run", "--split-pos", "nope"]).is_err());
+        assert!(Cli::try_parse_from(["splinter", "test", "-6"]).is_ok());
+        assert!(Cli::try_parse_from(["splinter", "gui", "--tray"]).is_ok());
     }
 
     #[test]

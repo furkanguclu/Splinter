@@ -15,6 +15,9 @@ const PACKET_BUF: usize = 0xFFFF + 0x100;
 const ERROR_NO_DATA: i32 = 232;
 /// Parallel DNS-over-HTTPS lookups.
 const DOH_WORKERS: usize = 4;
+/// Consecutive receive errors after which the engine gives up (the driver
+/// was probably unloaded or the handle broke); the service then restarts it.
+const MAX_RECV_ERRORS: u32 = 200;
 
 type DnsJob = (Vec<u8>, Address);
 
@@ -108,6 +111,13 @@ impl Runner {
         *self.stats.lock().unwrap()
     }
 
+    /// False once the packet thread has ended without being asked to stop
+    /// (or after [`stop`](Self::stop)).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// Blocks until the runner is stopped through a [`Stopper`].
     pub fn wait(mut self) -> Stats {
         if let Some(t) = self.thread.take() {
@@ -173,16 +183,26 @@ fn packet_loop(
 ) {
     let mut buf = vec![0u8; PACKET_BUF];
     let mut n: u64 = 0;
+    let mut errors: u32 = 0;
     while running.load(Ordering::SeqCst) {
         let (len, addr) = match divert.recv(&mut buf) {
-            Ok(r) => r,
+            Ok(r) => {
+                errors = 0;
+                r
+            }
             Err(e)
                 if !running.load(Ordering::SeqCst) || e.raw_os_error() == Some(ERROR_NO_DATA) =>
             {
                 break
             }
             Err(e) => {
+                errors += 1;
+                if errors >= MAX_RECV_ERRORS {
+                    log::error!("packet engine stopped after repeated receive errors: {e}");
+                    break;
+                }
                 log::warn!("recv failed: {e}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             }
         };

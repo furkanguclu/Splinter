@@ -1,36 +1,89 @@
-//! The Splinter app: one big toggle, a status line and a tray icon.
+//! The Splinter app: one big toggle, a status line, a few settings and a
+//! tray icon. English or Turkish, light or dark.
 //!
 //! The GUI does not process packets itself. It controls the `Splinter`
 //! Windows service, so the connection keeps working when the window is
 //! closed, and survives the app being quit.
 
-use crate::{config, elevate, find, service};
+use crate::i18n::{self, Texts};
+use crate::settings::{self, AppSettings, Lang, SvcPhase, SvcStatus, Theme};
+use crate::{autostart, config, elevate, find, netwatch, service};
 use anyhow::anyhow;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use splinter_core::Strategy;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/logo-256.png");
 
-const BG_TOP: Color32 = Color32::from_rgb(0x17, 0x22, 0x3d);
-const BG_BOTTOM: Color32 = Color32::from_rgb(0x0a, 0x0f, 0x1d);
-const CYAN: Color32 = Color32::from_rgb(0x22, 0xd3, 0xee);
-const LIME: Color32 = Color32::from_rgb(0xa3, 0xe6, 0x35);
-const TRACK_OFF: Color32 = Color32::from_rgb(0x2a, 0x35, 0x50);
-const TEXT: Color32 = Color32::from_rgb(0xe2, 0xe8, 0xf0);
-const MUTED: Color32 = Color32::from_rgb(0x94, 0xa3, 0xb8);
-const CARD: Color32 = Color32::from_rgb(0x15, 0x1e, 0x35);
-const WARN: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
-const ERROR: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
+/// Colors of one theme.
+struct Palette {
+    bg_top: Color32,
+    bg_bottom: Color32,
+    accent_a: Color32,
+    accent_b: Color32,
+    track_off: Color32,
+    knob_off: Color32,
+    text: Color32,
+    muted: Color32,
+    card: Color32,
+    card_stroke: Color32,
+    ok: Color32,
+    warn: Color32,
+    error: Color32,
+    footer: Color32,
+}
+
+const DARK: Palette = Palette {
+    bg_top: Color32::from_rgb(0x17, 0x22, 0x3d),
+    bg_bottom: Color32::from_rgb(0x0a, 0x0f, 0x1d),
+    accent_a: Color32::from_rgb(0x22, 0xd3, 0xee),
+    accent_b: Color32::from_rgb(0xa3, 0xe6, 0x35),
+    track_off: Color32::from_rgb(0x2a, 0x35, 0x50),
+    knob_off: Color32::from_rgb(0xcb, 0xd5, 0xe1),
+    text: Color32::from_rgb(0xe2, 0xe8, 0xf0),
+    muted: Color32::from_rgb(0x94, 0xa3, 0xb8),
+    card: Color32::from_rgb(0x15, 0x1e, 0x35),
+    card_stroke: Color32::from_rgba_premultiplied(10, 10, 10, 10),
+    ok: Color32::from_rgb(0xa3, 0xe6, 0x35),
+    warn: Color32::from_rgb(0xfb, 0xbf, 0x24),
+    error: Color32::from_rgb(0xf8, 0x71, 0x71),
+    footer: Color32::from_rgb(0x64, 0x74, 0x8b),
+};
+
+const LIGHT: Palette = Palette {
+    bg_top: Color32::from_rgb(0xf8, 0xfa, 0xfc),
+    bg_bottom: Color32::from_rgb(0xe2, 0xe8, 0xf0),
+    accent_a: Color32::from_rgb(0x06, 0xb6, 0xd4),
+    accent_b: Color32::from_rgb(0x84, 0xcc, 0x16),
+    track_off: Color32::from_rgb(0xcb, 0xd5, 0xe1),
+    knob_off: Color32::WHITE,
+    text: Color32::from_rgb(0x0f, 0x17, 0x2a),
+    muted: Color32::from_rgb(0x47, 0x55, 0x69),
+    card: Color32::WHITE,
+    card_stroke: Color32::from_rgba_premultiplied(0, 0, 0, 18),
+    ok: Color32::from_rgb(0x4d, 0x7c, 0x0f),
+    warn: Color32::from_rgb(0xb4, 0x53, 0x09),
+    error: Color32::from_rgb(0xdc, 0x26, 0x26),
+    footer: Color32::from_rgb(0x64, 0x74, 0x8b),
+};
+
+fn palette(t: Theme) -> &'static Palette {
+    match t {
+        Theme::Dark => &DARK,
+        Theme::Light => &LIGHT,
+    }
+}
 
 enum Cmd {
     Toggle,
     SetAutostart(bool),
+    SetTrayAtLogin(bool),
     StopGoodbye,
     Find,
+    /// The service died and Windows did not bring it back: start it again.
+    Reconnect,
 }
 
 enum UiMsg {
@@ -42,16 +95,20 @@ enum UiMsg {
 struct Shared {
     state: Option<service::State>,
     autostart: bool,
+    tray_task: bool,
     goodbye: bool,
     custom: bool,
+    svc: SvcStatus,
     busy: Option<String>,
+    connecting: bool,
     error: Option<String>,
     note: Option<String>,
+    lang: Lang,
 }
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(tray: bool) -> anyhow::Result<()> {
     if !elevate::is_elevated() {
-        if elevate::relaunch_as_admin("gui") {
+        if elevate::relaunch_as_admin(if tray { "gui --tray" } else { "gui" }) {
             return Ok(());
         }
         return Err(anyhow!(
@@ -59,14 +116,19 @@ pub fn run() -> anyhow::Result<()> {
         ));
     }
     elevate::hide_own_console();
+    let Some(show_signal) = elevate::claim_instance() else {
+        // Already running: that copy now shows its window.
+        return Ok(());
+    };
 
     let (rgba, w, h) = decode_png(LOGO_PNG);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Splinter")
-            .with_inner_size([340.0, 540.0])
+            .with_inner_size([360.0, 680.0])
             .with_resizable(false)
             .with_maximize_button(false)
+            .with_visible(!tray)
             .with_icon(Arc::new(egui::IconData {
                 rgba,
                 width: w,
@@ -78,7 +140,7 @@ pub fn run() -> anyhow::Result<()> {
     eframe::run_native(
         "Splinter",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, show_signal)))),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))
 }
@@ -115,11 +177,17 @@ fn refresh(shared: &Mutex<Shared>) {
     let autostart = service::auto_start();
     let goodbye = service::goodbyedpi_running();
     let custom = config::path().exists();
+    let svc = settings::read_status();
     let mut s = shared.lock().unwrap();
     s.state = Some(state);
     s.autostart = autostart;
     s.goodbye = goodbye;
     s.custom = custom;
+    s.svc = svc;
+}
+
+fn texts_of(shared: &Mutex<Shared>) -> &'static Texts {
+    i18n::texts(shared.lock().unwrap().lang)
 }
 
 fn set_busy(shared: &Mutex<Shared>, ctx: &egui::Context, busy: Option<&str>) {
@@ -129,6 +197,7 @@ fn set_busy(shared: &Mutex<Shared>, ctx: &egui::Context, busy: Option<&str>) {
 
 fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     for cmd in rx {
+        let t = texts_of(&shared);
         let result = match cmd {
             Cmd::Toggle => {
                 let running = matches!(
@@ -136,14 +205,13 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
                     service::State::Running | service::State::Starting
                 );
                 if running {
-                    set_busy(&shared, &ctx, Some("Disconnecting..."));
+                    set_busy(&shared, &ctx, Some(t.disconnecting));
                     service::stop()
                 } else if service::goodbyedpi_running() {
-                    Err(anyhow!(
-                        "GoodbyeDPI is running. Stop it first (button below)."
-                    ))
+                    Err(anyhow!(t.goodbye_error))
                 } else {
-                    set_busy(&shared, &ctx, Some("Connecting..."));
+                    shared.lock().unwrap().connecting = true;
+                    set_busy(&shared, &ctx, Some(t.connecting));
                     let first_time = service::state() == service::State::NotInstalled;
                     // First connect: start with Windows by default, like most VPN apps.
                     let r = if first_time {
@@ -154,18 +222,32 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
                     r.and_then(|_| service::start())
                 }
             }
+            Cmd::Reconnect => {
+                set_busy(&shared, &ctx, Some(t.reconnecting));
+                let r = service::start();
+                if r.is_ok() {
+                    shared.lock().unwrap().note = Some(t.auto_reconnected.to_string());
+                }
+                r
+            }
             Cmd::SetAutostart(on) => service::set_auto_start(on),
+            Cmd::SetTrayAtLogin(on) => {
+                let r = autostart::set(on);
+                shared.lock().unwrap().tray_task = autostart::enabled();
+                r
+            }
             Cmd::StopGoodbye => {
-                set_busy(&shared, &ctx, Some("Stopping GoodbyeDPI..."));
+                set_busy(&shared, &ctx, Some(t.stopping_goodbye));
                 let r = service::stop_goodbyedpi();
                 std::thread::sleep(Duration::from_secs(1));
                 r
             }
-            Cmd::Find => run_finder(&shared, &ctx),
+            Cmd::Find => run_finder(&shared, &ctx, t),
         };
         {
             let mut s = shared.lock().unwrap();
             s.busy = None;
+            s.connecting = false;
             s.error = result.err().map(|e| format!("{e:#}"));
         }
         refresh(&shared);
@@ -173,23 +255,21 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
     }
 }
 
-fn run_finder(shared: &Mutex<Shared>, ctx: &egui::Context) -> anyhow::Result<()> {
+fn run_finder(shared: &Mutex<Shared>, ctx: &egui::Context, t: &Texts) -> anyhow::Result<()> {
     if service::goodbyedpi_running() {
-        return Err(anyhow!(
-            "GoodbyeDPI is running. Stop it first (button below)."
-        ));
+        return Err(anyhow!(t.goodbye_error));
     }
     let was_running = service::state() == service::State::Running;
-    set_busy(shared, ctx, Some("Finding the best settings..."));
+    set_busy(shared, ctx, Some(t.finding));
     service::stop()?;
-    let base = Strategy::preset("turkey").expect("preset");
+    let base = config::load_or_default();
     let report = find::find(&base, &find::default_sites(), &mut |p| {
         let text = match p {
-            find::Progress::Resolving => "Looking up test sites...".to_string(),
-            find::Progress::Baseline => "Checking what is blocked...".to_string(),
-            find::Progress::Blocked(b) => format!("{} blocked sites found", b.len()),
+            find::Progress::Resolving => t.looking_up.to_string(),
+            find::Progress::Baseline => t.checking_blocked.to_string(),
+            find::Progress::Blocked(b) => i18n::fill(t.blocked_found, &[("n", b.len())]),
             find::Progress::Trying { index, total, .. } => {
-                format!("Trying method {}/{total}...", index + 1)
+                i18n::fill(t.trying, &[("i", index + 1), ("n", total)])
             }
             find::Progress::Tried { .. } => return,
         };
@@ -198,16 +278,15 @@ fn run_finder(shared: &Mutex<Shared>, ctx: &egui::Context) -> anyhow::Result<()>
     let note = match report {
         Ok(r) => match r.best {
             Some((cand, ok)) => {
-                config::save(&cand.strategy, &format!("Found by the app: {}", cand.name))?;
-                format!(
-                    "Saved the best method ({ok}/{} blocked sites open).",
-                    r.blocked.len()
-                )
+                let why = format!("Found by the app: {}", cand.name);
+                config::save(&cand.strategy, &why)?;
+                if let Some(net) = netwatch::current() {
+                    settings::save_profile(&net, &cand.strategy, &why)?;
+                }
+                i18n::fill(t.saved_best, &[("ok", ok), ("n", r.blocked.len())])
             }
-            None if r.blocked.is_empty() => {
-                "Nothing seems blocked right now. Keeping the defaults.".into()
-            }
-            None => "No method opened the blocked sites. They may be blocked by IP.".into(),
+            None if r.blocked.is_empty() => t.nothing_blocked.into(),
+            None => t.nothing_works.into(),
         },
         Err(e) => {
             if was_running {
@@ -218,10 +297,41 @@ fn run_finder(shared: &Mutex<Shared>, ctx: &egui::Context) -> anyhow::Result<()>
     };
     shared.lock().unwrap().note = Some(note);
     if was_running {
-        set_busy(shared, ctx, Some("Reconnecting..."));
+        set_busy(shared, ctx, Some(t.reconnecting));
         service::start()?;
     }
     Ok(())
+}
+
+/// Background loop: keeps the status fresh and, as a last resort, restarts
+/// a service that died and was not restarted by Windows.
+fn watcher(shared: Arc<Mutex<Shared>>, tx: mpsc::Sender<Cmd>, ctx: egui::Context) {
+    // Windows' own recovery restarts the service after 5 s; only step in if
+    // it stays down much longer than that.
+    const GRACE: Duration = Duration::from_secs(20);
+    let mut stopped_since: Option<Instant> = None;
+    let mut last_try: Option<Instant> = None;
+    loop {
+        refresh(&shared);
+        ctx.request_repaint();
+        let s = shared.lock().unwrap().clone();
+        let crashed = s.state == Some(service::State::Stopped)
+            && matches!(s.svc.phase, SvcPhase::Running | SvcPhase::Finding)
+            && s.busy.is_none()
+            && !s.goodbye;
+        stopped_since = if crashed {
+            stopped_since.or(Some(Instant::now()))
+        } else {
+            None
+        };
+        let due = stopped_since.is_some_and(|t| t.elapsed() >= GRACE)
+            && last_try.is_none_or(|t| t.elapsed() >= GRACE * 3);
+        if due && settings::load().auto_reconnect {
+            last_try = Some(Instant::now());
+            let _ = tx.send(Cmd::Reconnect);
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+    }
 }
 
 struct App {
@@ -230,18 +340,24 @@ struct App {
     ui_rx: mpsc::Receiver<UiMsg>,
     tray: Option<TrayIcon>,
     tray_toggle: MenuItem,
+    tray_open: MenuItem,
+    tray_quit: MenuItem,
     icon_on: tray_icon::Icon,
     icon_off: tray_icon::Icon,
-    tray_shown_on: Option<bool>,
+    tray_shown: Option<(bool, Lang)>,
     logo: egui::TextureHandle,
     quitting: bool,
-    toggle_id: tray_icon::menu::MenuId,
+    prefs: AppSettings,
+    lang: Lang,
+    theme_applied: Option<Theme>,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, show_signal: elevate::ShowSignal) -> Self {
         let ctx = cc.egui_ctx.clone();
-        ctx.set_visuals(egui::Visuals::dark());
+        let prefs = settings::load();
+        let lang = prefs.language.unwrap_or_else(i18n::system_lang);
+        let t = i18n::texts(lang);
 
         let (rgba, w, h) = decode_png(LOGO_PNG);
         let logo = ctx.load_texture(
@@ -250,7 +366,10 @@ impl App {
             egui::TextureOptions::LINEAR,
         );
 
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            lang,
+            ..Shared::default()
+        }));
         let (tx, rx) = mpsc::channel();
         {
             let shared = Arc::clone(&shared);
@@ -260,23 +379,30 @@ impl App {
         {
             let shared = Arc::clone(&shared);
             let ctx = ctx.clone();
-            std::thread::spawn(move || loop {
-                refresh(&shared);
+            let tx = tx.clone();
+            std::thread::spawn(move || watcher(shared, tx, ctx));
+        }
+        {
+            // Querying Task Scheduler is slow-ish: once at start, then after changes.
+            let shared = Arc::clone(&shared);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let on = autostart::enabled();
+                shared.lock().unwrap().tray_task = on;
                 ctx.request_repaint();
-                std::thread::sleep(Duration::from_millis(1500));
             });
         }
 
         // Tray icon and menu.
         let (icon_on, icon_off) = tray_icons();
-        let tray_toggle = MenuItem::new("Connect", true, None);
-        let open = MenuItem::new("Open Splinter", true, None);
-        let quit = MenuItem::new("Quit app", true, None);
+        let tray_toggle = MenuItem::new(t.tray_connect, true, None);
+        let tray_open = MenuItem::new(t.tray_open, true, None);
+        let tray_quit = MenuItem::new(t.tray_quit, true, None);
         let menu = Menu::new();
         let _ = menu.append(&tray_toggle);
-        let _ = menu.append(&open);
+        let _ = menu.append(&tray_open);
         let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&quit);
+        let _ = menu.append(&tray_quit);
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
@@ -290,8 +416,8 @@ impl App {
         {
             let ids = (
                 tray_toggle.id().clone(),
-                open.id().clone(),
-                quit.id().clone(),
+                tray_open.id().clone(),
+                tray_quit.id().clone(),
             );
             let ui_tx = ui_tx.clone();
             let tx = tx.clone();
@@ -308,6 +434,7 @@ impl App {
             })));
         }
         {
+            let ui_tx = ui_tx.clone();
             let ctx = ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 let show = matches!(
@@ -324,43 +451,72 @@ impl App {
                 }
             }));
         }
+        {
+            // Another copy of the app was started: show this window instead.
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                while show_signal.wait() {
+                    if ui_tx.send(UiMsg::Show).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
 
-        let toggle_id = tray_toggle.id().clone();
         Self {
             shared,
             tx,
             ui_rx,
             tray,
             tray_toggle,
+            tray_open,
+            tray_quit,
             icon_on,
             icon_off,
-            tray_shown_on: None,
+            tray_shown: None,
             logo,
             quitting: false,
-            toggle_id,
+            prefs,
+            lang,
+            theme_applied: None,
         }
     }
 
     fn update_tray(&mut self, on: bool) {
-        if self.tray_shown_on == Some(on) {
+        if self.tray_shown == Some((on, self.lang)) {
             return;
         }
-        self.tray_shown_on = Some(on);
-        let _ = &self.toggle_id;
-        self.tray_toggle
-            .set_text(if on { "Disconnect" } else { "Connect" });
-        if let Some(t) = &self.tray {
-            let _ = t.set_icon(Some(if on {
+        self.tray_shown = Some((on, self.lang));
+        let t = i18n::texts(self.lang);
+        self.tray_toggle.set_text(if on {
+            t.tray_disconnect
+        } else {
+            t.tray_connect
+        });
+        self.tray_open.set_text(t.tray_open);
+        self.tray_quit.set_text(t.tray_quit);
+        if let Some(tray) = &self.tray {
+            let _ = tray.set_icon(Some(if on {
                 self.icon_on.clone()
             } else {
                 self.icon_off.clone()
             }));
-            let _ = t.set_tooltip(Some(if on {
-                "Splinter: connected"
-            } else {
-                "Splinter: disconnected"
-            }));
+            let _ = tray.set_tooltip(Some(if on { t.tip_on } else { t.tip_off }));
         }
+    }
+
+    fn save_prefs(&mut self) {
+        if let Err(e) = settings::save(&self.prefs) {
+            self.shared.lock().unwrap().error = Some(format!("{e:#}"));
+        }
+    }
+
+    fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+        self.prefs.language = Some(lang);
+        self.shared.lock().unwrap().lang = lang;
+        self.save_prefs();
     }
 }
 
@@ -371,27 +527,27 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 /// Paints a vertical gradient over `rect`.
-fn paint_background(painter: &egui::Painter, rect: Rect) {
+fn paint_background(painter: &egui::Painter, rect: Rect, pal: &Palette) {
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), BG_TOP);
-    mesh.colored_vertex(rect.right_top(), BG_TOP);
-    mesh.colored_vertex(rect.left_bottom(), BG_BOTTOM);
-    mesh.colored_vertex(rect.right_bottom(), BG_BOTTOM);
+    mesh.colored_vertex(rect.left_top(), pal.bg_top);
+    mesh.colored_vertex(rect.right_top(), pal.bg_top);
+    mesh.colored_vertex(rect.left_bottom(), pal.bg_bottom);
+    mesh.colored_vertex(rect.right_bottom(), pal.bg_bottom);
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(1, 3, 2);
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// A pill filled with a horizontal cyan-to-lime gradient, faded from the
-/// "off" color by `t` (0 = off, 1 = on).
-fn paint_pill(painter: &egui::Painter, rect: Rect, t: f32) {
+/// A pill filled with a horizontal accent gradient, faded from the "off"
+/// color by `t` (0 = off, 1 = on).
+fn paint_pill(painter: &egui::Painter, rect: Rect, t: f32, pal: &Palette) {
     let r = rect.height() / 2.0;
     let c = rect.center();
     let left_c = Pos2::new(rect.left() + r, c.y);
     let right_c = Pos2::new(rect.right() - r, c.y);
     let color_at = |x: f32| {
-        let g = lerp(CYAN, LIME, (x - rect.left()) / rect.width());
-        lerp(TRACK_OFF, g, t)
+        let g = lerp(pal.accent_a, pal.accent_b, (x - rect.left()) / rect.width());
+        lerp(pal.track_off, g, t)
     };
     let mut pts = Vec::new();
     let steps = 24;
@@ -415,13 +571,13 @@ fn paint_pill(painter: &egui::Painter, rect: Rect, t: f32) {
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn toggle(ui: &mut egui::Ui, id: &str, on: bool, size: Vec2) -> egui::Response {
+fn toggle(ui: &mut egui::Ui, id: &str, on: bool, size: Vec2, pal: &Palette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let t = ui
         .ctx()
         .animate_bool_with_time(ui.scope_id().with(id), on, 0.22);
     let painter = ui.painter();
-    paint_pill(painter, rect, t);
+    paint_pill(painter, rect, t, pal);
     let r = rect.height() / 2.0;
     let knob_x = egui::lerp((rect.left() + r)..=(rect.right() - r), t);
     let knob = Pos2::new(knob_x, rect.center().y);
@@ -430,19 +586,59 @@ fn toggle(ui: &mut egui::Ui, id: &str, on: bool, size: Vec2) -> egui::Response {
         r * 0.78,
         Color32::from_black_alpha(60),
     );
-    painter.circle_filled(
-        knob,
-        r * 0.78,
-        lerp(Color32::from_rgb(0xcb, 0xd5, 0xe1), Color32::WHITE, t),
-    );
+    painter.circle_filled(knob, r * 0.78, lerp(pal.knob_off, Color32::WHITE, t));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
 }
 
+/// Sun (switch to light) or moon (switch to dark) icon button.
+fn theme_button(ui: &mut egui::Ui, theme: Theme, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let c = rect.center();
+    let painter = ui.painter();
+    let color = if resp.hovered() { pal.text } else { pal.muted };
+    match theme {
+        Theme::Dark => {
+            painter.circle_filled(c, 4.5, color);
+            for i in 0..8 {
+                let d = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0);
+                painter.line_segment([c + d * 7.0, c + d * 10.0], Stroke::new(1.6, color));
+            }
+        }
+        Theme::Light => {
+            painter.circle_filled(c, 7.5, color);
+            painter.circle_filled(c + Vec2::new(3.5, -3.0), 6.5, pal.bg_top);
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// A settings line with a label and a small switch. Returns true when clicked.
+fn setting_row(ui: &mut egui::Ui, id: &str, label: &str, on: bool, pal: &Palette) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(13.0).color(pal.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            clicked = toggle(ui, id, on, Vec2::new(40.0, 22.0), pal).clicked();
+        });
+    });
+    clicked
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.theme_applied != Some(self.prefs.theme) {
+            self.theme_applied = Some(self.prefs.theme);
+            ctx.set_theme(match self.prefs.theme {
+                Theme::Dark => egui::Theme::Dark,
+                Theme::Light => egui::Theme::Light,
+            });
+        }
         while let Ok(msg) = self.ui_rx.try_recv() {
             match msg {
                 UiMsg::Show => {
@@ -468,17 +664,53 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let s = self.shared.lock().unwrap().clone();
+        let t = i18n::texts(self.lang);
+        let pal = palette(self.prefs.theme);
         let full = ui.max_rect();
-        paint_background(ui.painter(), full);
+        paint_background(ui.painter(), full, pal);
+
+        // Top-right: language and theme.
+        let bar = Rect::from_min_size(
+            Pos2::new(full.right() - 120.0, full.top() + 8.0),
+            Vec2::new(110.0, 28.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let next = match self.prefs.theme {
+                    Theme::Dark => Theme::Light,
+                    Theme::Light => Theme::Dark,
+                };
+                if theme_button(ui, self.prefs.theme, pal)
+                    .on_hover_text(t.theme_tip)
+                    .clicked()
+                {
+                    self.prefs.theme = next;
+                    self.save_prefs();
+                }
+                ui.add_space(4.0);
+                for lang in [Lang::En, Lang::Tr] {
+                    let name = match lang {
+                        Lang::En => "EN",
+                        Lang::Tr => "TR",
+                    };
+                    let current = self.lang == lang;
+                    let text = egui::RichText::new(name)
+                        .size(12.5)
+                        .strong()
+                        .color(if current { pal.accent_a } else { pal.muted });
+                    let resp = ui.add(egui::Button::new(text).frame(false));
+                    if !current && resp.on_hover_text(t.lang_tip).clicked() {
+                        self.set_lang(lang);
+                    }
+                }
+            });
+        });
 
         let on = shared_on(&s);
-        let connecting = s
-            .busy
-            .as_deref()
-            .is_some_and(|b| b.starts_with("Connecting"));
+        let finding_here = on && s.svc.phase == SvcPhase::Finding;
 
         ui.vertical_centered(|ui| {
-            ui.add_space(34.0);
+            ui.add_space(28.0);
             ui.add(egui::Image::new(egui::load::SizedTexture::new(
                 self.logo.id(),
                 Vec2::splat(64.0),
@@ -488,112 +720,133 @@ impl eframe::App for App {
                 egui::RichText::new("Splinter")
                     .size(22.0)
                     .strong()
-                    .color(TEXT),
+                    .color(pal.text),
             );
-            ui.add_space(40.0);
+            ui.add_space(30.0);
 
             let enabled = s.busy.is_none() && s.state.is_some();
-            let resp = toggle(ui, "main-toggle", on || connecting, Vec2::new(150.0, 84.0));
+            let resp = toggle(
+                ui,
+                "main-toggle",
+                on || s.connecting,
+                Vec2::new(150.0, 84.0),
+                pal,
+            );
             if resp.clicked() && enabled {
                 let _ = self.tx.send(Cmd::Toggle);
             }
-            ui.add_space(26.0);
+            ui.add_space(22.0);
 
             let (title, color) = if let Some(b) = &s.busy {
-                (b.clone(), TEXT)
+                (b.clone(), pal.text)
+            } else if finding_here {
+                (t.finding_network.to_string(), pal.text)
             } else if on {
-                ("Connected".to_string(), LIME)
+                (t.connected.to_string(), pal.ok)
             } else if s.state.is_none() {
-                ("Loading...".to_string(), MUTED)
+                (t.loading.to_string(), pal.muted)
             } else {
-                ("Disconnected".to_string(), TEXT)
+                (t.disconnected.to_string(), pal.text)
             };
             ui.label(egui::RichText::new(title).size(24.0).strong().color(color));
             ui.add_space(6.0);
-            let sub = if on {
-                "Blocked sites open again.\nGames and other traffic are not touched."
-            } else {
-                "Your connection is not changed."
-            };
-            ui.label(egui::RichText::new(sub).size(13.0).color(MUTED));
-            if s.busy.is_some() {
+            let sub = if on { t.sub_on } else { t.sub_off };
+            ui.label(egui::RichText::new(sub).size(13.0).color(pal.muted));
+            if s.busy.is_some() || finding_here {
                 ui.add_space(8.0);
-                ui.add(egui::Spinner::new().size(16.0).color(CYAN));
+                ui.add(egui::Spinner::new().size(16.0).color(pal.accent_a));
             }
             if let Some(e) = &s.error {
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new(e).size(12.5).color(ERROR));
+                ui.label(egui::RichText::new(e).size(12.5).color(pal.error));
             }
             if let Some(n) = &s.note {
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new(n).size(12.5).color(CYAN));
+                ui.label(egui::RichText::new(n).size(12.5).color(pal.accent_a));
             }
         });
 
         // Bottom card with the few settings there are.
         let card = Rect::from_min_max(
-            Pos2::new(full.left() + 16.0, full.bottom() - 150.0),
+            Pos2::new(full.left() + 16.0, full.bottom() - 262.0),
             Pos2::new(full.right() - 16.0, full.bottom() - 34.0),
         );
-        ui.painter().rect_filled(card, 14.0, CARD);
+        ui.painter().rect_filled(card, 14.0, pal.card);
         ui.painter().rect_stroke(
             card,
             14.0,
-            Stroke::new(1.0, Color32::from_white_alpha(10)),
+            Stroke::new(1.0, pal.card_stroke),
             egui::StrokeKind::Inside,
         );
         let inner = card.shrink2(Vec2::new(16.0, 12.0));
+        let idle = s.busy.is_none();
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Connect when Windows starts")
-                        .size(13.5)
-                        .color(TEXT),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let installed = !matches!(s.state, Some(service::State::NotInstalled) | None);
-                    let auto = s.autostart || !installed;
-                    if toggle(ui, "autostart", auto, Vec2::new(40.0, 22.0)).clicked()
-                        && s.busy.is_none()
-                    {
-                        let _ = self.tx.send(Cmd::SetAutostart(!auto));
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let label = egui::RichText::new("Find the best settings for my ISP")
-                    .size(13.5)
-                    .color(CYAN);
-                if ui
-                    .add_enabled(s.busy.is_none(), egui::Button::new(label).frame(false))
-                    .clicked()
-                {
-                    self.shared.lock().unwrap().note = None;
-                    let _ = self.tx.send(Cmd::Find);
-                }
-            });
-            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let installed = !matches!(s.state, Some(service::State::NotInstalled) | None);
+            let auto = s.autostart || !installed;
+            if setting_row(ui, "autostart", t.autostart, auto, pal) && idle {
+                let _ = self.tx.send(Cmd::SetAutostart(!auto));
+            }
+            if setting_row(ui, "tray-login", t.tray_at_login, s.tray_task, pal) && idle {
+                let _ = self.tx.send(Cmd::SetTrayAtLogin(!s.tray_task));
+            }
+            if setting_row(
+                ui,
+                "reconnect",
+                t.auto_reconnect,
+                self.prefs.auto_reconnect,
+                pal,
+            ) {
+                self.prefs.auto_reconnect = !self.prefs.auto_reconnect;
+                self.save_prefs();
+            }
+            if setting_row(
+                ui,
+                "auto-find",
+                t.auto_find,
+                self.prefs.auto_find_on_network_change,
+                pal,
+            ) {
+                self.prefs.auto_find_on_network_change = !self.prefs.auto_find_on_network_change;
+                self.save_prefs();
+            }
+            ui.add_space(2.0);
+            let label = egui::RichText::new(t.find_button)
+                .size(13.5)
+                .color(pal.accent_a);
+            if ui
+                .add_enabled(idle, egui::Button::new(label).frame(false))
+                .clicked()
+            {
+                self.shared.lock().unwrap().note = None;
+                let _ = self.tx.send(Cmd::Find);
+            }
             if s.goodbye {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("GoodbyeDPI is running")
+                        egui::RichText::new(t.goodbye_running)
                             .size(12.5)
-                            .color(WARN),
+                            .color(pal.warn),
                     );
-                    let b =
-                        egui::Button::new(egui::RichText::new("Stop it").size(12.5).color(TEXT));
-                    if ui.add_enabled(s.busy.is_none(), b).clicked() {
+                    let b = egui::Button::new(
+                        egui::RichText::new(t.stop_it).size(12.5).color(pal.text),
+                    );
+                    if ui.add_enabled(idle, b).clicked() {
                         let _ = self.tx.send(Cmd::StopGoodbye);
                     }
                 });
             } else {
                 let mode = if s.custom {
-                    "Settings: found for your ISP"
+                    t.settings_custom
                 } else {
-                    "Settings: default (Turkey)"
+                    t.settings_default
                 };
-                ui.label(egui::RichText::new(mode).size(12.0).color(MUTED));
+                let line = if on && !s.svc.network.is_empty() {
+                    format!("{mode}  ·  {}: {}", t.settings_network, s.svc.network)
+                } else {
+                    mode.to_string()
+                };
+                ui.label(egui::RichText::new(line).size(12.0).color(pal.muted));
             }
         });
 
@@ -601,9 +854,9 @@ impl eframe::App for App {
         ui.painter().text(
             footer,
             egui::Align2::CENTER_CENTER,
-            format!("v{}  ·  open source", env!("CARGO_PKG_VERSION")),
+            format!("v{}  ·  {}", env!("CARGO_PKG_VERSION"), t.footer),
             egui::FontId::proportional(11.0),
-            Color32::from_rgb(0x64, 0x74, 0x8b),
+            pal.footer,
         );
     }
 }

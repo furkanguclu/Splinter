@@ -2,13 +2,19 @@
 //! the hidden `service-run` entry point used by the Service Control Manager.
 
 use crate::config;
+use crate::find;
+use crate::netwatch::{self, NetId};
 use crate::runtime::Runner;
+use crate::settings::{self, SvcPhase};
 use anyhow::{Context, Result};
+use splinter_core::Strategy;
 use std::ffi::OsString;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
@@ -98,7 +104,28 @@ pub fn install(auto_start: bool) -> Result<()> {
             .context("creating the Splinter service")?,
     };
     let _ = svc.set_description(DESCRIPTION);
+    set_recovery(&svc);
     Ok(())
+}
+
+/// Lets Windows restart the service if it crashes or stops with an error.
+fn set_recovery(svc: &windows_service::service::Service) {
+    let restart = |secs| ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(secs),
+    };
+    let actions = ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 3600)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart(5), restart(15), restart(60)]),
+    };
+    if let Err(e) = svc.update_failure_actions(actions) {
+        log::debug!("could not set service recovery actions: {e}");
+    }
+    if let Err(e) = svc.set_failure_actions_on_non_crash_failures(true) {
+        log::debug!("could not enable recovery on errors: {e}");
+    }
 }
 
 pub fn set_auto_start(auto_start: bool) -> Result<()> {
@@ -121,6 +148,13 @@ pub fn start() -> Result<()> {
         install(false)?;
     }
     let m = manager(false)?;
+    // Services installed by older versions get the recovery settings too.
+    if let Ok(svc) = m.open_service(
+        SERVICE_NAME,
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+    ) {
+        set_recovery(&svc);
+    }
     let svc = m.open_service(
         SERVICE_NAME,
         ServiceAccess::START | ServiceAccess::QUERY_STATUS,
@@ -217,6 +251,217 @@ fn status(state: ServiceState, exit: u32) -> ServiceStatus {
     }
 }
 
+/// How often the service checks the engine and the network.
+const TICK: Duration = Duration::from_secs(3);
+/// Longest wait between two restart attempts of a failing engine.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Wait before retrying a finder run that failed (e.g. no internet yet).
+const FIND_RETRY: Duration = Duration::from_secs(60);
+const FIND_ATTEMPTS: u32 = 3;
+
+type FindJob = JoinHandle<Result<(Strategy, String)>>;
+
+/// Keeps the engine running: restarts it after failures and switches (or
+/// searches) settings when the computer moves to another network.
+struct Supervisor {
+    runner: Option<Runner>,
+    watcher: netwatch::Watcher,
+    finder: Option<(NetId, FindJob)>,
+    /// Network waiting for a finder retry, attempts so far and when to retry.
+    retry: Option<(NetId, u32, Instant)>,
+    failures: u32,
+    next_restart: Instant,
+}
+
+fn net_label(net: Option<&NetId>) -> String {
+    net.map(|n| n.label.clone()).unwrap_or_default()
+}
+
+impl Supervisor {
+    fn new() -> Self {
+        Self {
+            runner: None,
+            watcher: netwatch::Watcher::new(),
+            finder: None,
+            retry: None,
+            failures: 0,
+            next_restart: Instant::now(),
+        }
+    }
+
+    fn label(&self) -> String {
+        net_label(self.watcher.network())
+    }
+
+    /// (Re)starts the engine with the settings for the current network.
+    fn start_engine(&mut self) -> Result<()> {
+        self.runner = None; // stops the old one first
+        let (strategy, source) = settings::strategy_for(self.watcher.network());
+        log::info!("starting ({source}): {}", crate::describe(&strategy));
+        self.runner = Some(Runner::start(strategy)?);
+        settings::write_status(SvcPhase::Running, &self.label());
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(r) = self.runner.take() {
+            let st = r.stop();
+            log::info!("engine stopped: {st:?}");
+        }
+    }
+
+    fn tick(&mut self) {
+        let prefs = settings::load();
+        if self.finder_tick() {
+            return;
+        }
+        self.health_tick(prefs.auto_reconnect);
+        self.network_tick(prefs.auto_find_on_network_change);
+        self.retry_tick(prefs.auto_find_on_network_change);
+    }
+
+    /// Handles a running finder. Returns true while it is still busy.
+    fn finder_tick(&mut self) -> bool {
+        let done = self.finder.as_ref().is_some_and(|(_, j)| j.is_finished());
+        if !done {
+            return self.finder.is_some();
+        }
+        let (net, job) = self.finder.take().expect("checked");
+        match job.join() {
+            Ok(Ok((strategy, note))) => {
+                log::info!("network {}: {note}", net.label);
+                if let Err(e) = settings::save_profile(&net, &strategy, &note) {
+                    log::warn!("could not save network settings: {e:#}");
+                }
+                self.retry = None;
+            }
+            Ok(Err(e)) => {
+                let attempts = match &self.retry {
+                    Some((n, a, _)) if n.key == net.key => a + 1,
+                    _ => 1,
+                };
+                log::warn!(
+                    "could not find settings for {} (attempt {attempts}): {e:#}",
+                    net.label
+                );
+                self.retry = (attempts < FIND_ATTEMPTS)
+                    .then(|| (net.clone(), attempts, Instant::now() + FIND_RETRY));
+            }
+            Err(_) => log::error!("the settings finder crashed"),
+        }
+        if let Err(e) = self.start_engine() {
+            log::error!("could not restart the engine: {e:#}");
+        }
+        false
+    }
+
+    fn health_tick(&mut self, auto_reconnect: bool) {
+        let alive = self.runner.as_ref().is_some_and(Runner::is_alive);
+        if alive {
+            if self.failures > 0 && Instant::now() > self.next_restart + MAX_BACKOFF {
+                self.failures = 0;
+            }
+            return;
+        }
+        if self.runner.is_some() {
+            log::warn!("the packet engine stopped unexpectedly");
+            self.runner = None;
+        }
+        if !auto_reconnect || Instant::now() < self.next_restart {
+            return;
+        }
+        match self.start_engine() {
+            Ok(()) => log::info!("reconnected"),
+            Err(e) => {
+                self.failures += 1;
+                let wait = Duration::from_secs(1 << self.failures.min(6)).min(MAX_BACKOFF);
+                log::warn!("reconnect failed ({e:#}); next try in {}s", wait.as_secs());
+                self.next_restart = Instant::now() + wait;
+            }
+        }
+    }
+
+    fn network_tick(&mut self, auto_find: bool) {
+        match self.watcher.poll() {
+            None => {}
+            Some(netwatch::Change::Offline) => {
+                log::info!("network connection lost; waiting");
+            }
+            Some(netwatch::Change::Joined(net)) => {
+                log::info!("network changed: {} ({})", net.label, net.key);
+                self.retry = None;
+                if settings::profile_for(&net).is_none() && auto_find {
+                    self.spawn_finder(net);
+                } else if let Err(e) = self.start_engine() {
+                    // Picks up the saved profile; also flushes the DNS cache.
+                    log::error!("could not restart the engine: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn retry_tick(&mut self, auto_find: bool) {
+        let due = matches!(&self.retry, Some((_, _, at)) if Instant::now() >= *at);
+        if !due {
+            return;
+        }
+        let still_here = self.watcher.network().map(|n| n.key.clone())
+            == self.retry.as_ref().map(|(n, _, _)| n.key.clone());
+        if !auto_find || !still_here {
+            self.retry = None;
+            return;
+        }
+        let (net, attempts, _) = self.retry.clone().expect("checked");
+        // Keep the attempt count, `finder_tick` adds one on failure.
+        self.retry = Some((net.clone(), attempts, Instant::now() + FIND_RETRY));
+        self.spawn_finder(net);
+    }
+
+    /// Stops the engine and searches settings for `net` in the background.
+    fn spawn_finder(&mut self, net: NetId) {
+        log::info!("searching the best settings for {}", net.label);
+        self.stop();
+        settings::write_status(SvcPhase::Finding, &net.label);
+        let base = config::load_or_default();
+        let job = std::thread::Builder::new()
+            .name("splinter-find".into())
+            .spawn(move || -> Result<(Strategy, String)> {
+                // Give DHCP, DNS and routes a moment after the switch.
+                std::thread::sleep(Duration::from_secs(3));
+                let report = find::find(&base, &find::default_sites(), &mut |p| {
+                    if let find::Progress::Trying { index, total, name } = p {
+                        log::info!("[{}/{total}] {name}", index + 1);
+                    }
+                })?;
+                Ok(match report.best {
+                    Some((cand, ok)) => (
+                        cand.strategy,
+                        format!(
+                            "found automatically: {} ({ok}/{} blocked sites open)",
+                            cand.name,
+                            report.blocked.len()
+                        ),
+                    ),
+                    None if report.blocked.is_empty() => {
+                        (base, "nothing blocked here, default settings".to_string())
+                    }
+                    None => (
+                        base,
+                        "no method helped (sites may be blocked by IP), default settings"
+                            .to_string(),
+                    ),
+                })
+            });
+        match job {
+            Ok(j) => self.finder = Some((net, j)),
+            Err(e) => {
+                log::error!("could not start the finder: {e}");
+                let _ = self.start_engine();
+            }
+        }
+    }
+}
+
 fn run_service() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let handle = service_control_handler::register(SERVICE_NAME, move |ev| match ev {
@@ -228,21 +473,30 @@ fn run_service() -> Result<()> {
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
     handle.set_service_status(status(ServiceState::StartPending, 0))?;
-    let strategy = config::load_or_default();
-    let runner = match Runner::start(strategy) {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("could not start: {e:#}");
-            handle.set_service_status(status(ServiceState::Stopped, 1))?;
-            return Err(e);
-        }
-    };
+    let mut sup = Supervisor::new();
+    if let Err(e) = sup.start_engine() {
+        log::error!("could not start: {e:#}");
+        // A non-zero exit lets Windows' recovery actions retry later.
+        handle.set_service_status(status(ServiceState::Stopped, 1))?;
+        return Err(e);
+    }
     log::info!("service running");
     handle.set_service_status(status(ServiceState::Running, 0))?;
-    let _ = rx.recv();
+    while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(TICK) {
+        sup.tick();
+        let gone = sup.runner.is_none() && sup.finder.is_none();
+        if gone && !settings::load().auto_reconnect {
+            log::warn!("engine stopped and automatic reconnect is off; stopping the service");
+            settings::write_status(SvcPhase::Stopped, &sup.label());
+            // Exit code 0: a clean stop, so Windows does not restart it either.
+            handle.set_service_status(status(ServiceState::Stopped, 0))?;
+            return Ok(());
+        }
+    }
     handle.set_service_status(status(ServiceState::StopPending, 0))?;
-    let st = runner.stop();
-    log::info!("service stopped: {st:?}");
+    sup.stop();
+    settings::write_status(SvcPhase::Stopped, &sup.label());
+    log::info!("service stopped");
     handle.set_service_status(status(ServiceState::Stopped, 0))?;
     Ok(())
 }

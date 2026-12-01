@@ -1,14 +1,28 @@
 //! Minimal, bounds-checked IPv4/IPv6 + TCP/UDP packet view.
 //!
 //! A [`Packet`] only stores offsets; the bytes stay in the caller's buffer.
-//! IPv4 fragments and IPv6 packets with extension headers are not parsed
-//! (they are simply passed through untouched by the engine).
+//! IPv6 hop-by-hop and destination-options extension headers are skipped.
+//! IPv4/IPv6 fragments and IPv6 routing, AH and ESP headers are not parsed
+//! (such packets are simply passed through untouched by the engine).
 
 use crate::checksum;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const PROTO_TCP: u8 = 6;
 pub const PROTO_UDP: u8 = 17;
+
+/// TCP flag bits (byte 13 of the TCP header).
+pub const TCP_FIN: u8 = 0x01;
+pub const TCP_SYN: u8 = 0x02;
+pub const TCP_RST: u8 = 0x04;
+pub const TCP_PSH: u8 = 0x08;
+pub const TCP_ACK: u8 = 0x10;
+
+/// IPv6 extension headers that may precede TCP/UDP.
+const V6_HOP_BY_HOP: u8 = 0;
+const V6_DEST_OPTS: u8 = 60;
+/// Upper bound on chained extension headers we are willing to walk.
+const V6_MAX_EXT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpVersion {
@@ -26,6 +40,8 @@ pub enum Transport {
 pub struct Packet {
     pub version: IpVersion,
     pub transport: Transport,
+    /// IP protocol number of the transport (after any IPv6 extension headers).
+    pub proto: u8,
     /// Offset of the TCP/UDP header (= IP header length).
     pub l4: usize,
     /// Offset of the transport payload.
@@ -69,7 +85,26 @@ impl Packet {
                 if total > buf.len() {
                     return None;
                 }
-                Self::parse_l4(buf, IpVersion::V6, buf[6], 40, total)
+                // Walk hop-by-hop / destination-options headers. Fragment
+                // (44), routing (43), AH (51), ESP (50) and anything else
+                // unknown end the walk and are rejected by `parse_l4`.
+                let mut next = buf[6];
+                let mut off = 40;
+                for _ in 0..V6_MAX_EXT {
+                    if next != V6_HOP_BY_HOP && next != V6_DEST_OPTS {
+                        break;
+                    }
+                    if off + 8 > total {
+                        return None;
+                    }
+                    let len = (usize::from(buf[off + 1]) + 1) * 8;
+                    next = buf[off];
+                    off += len;
+                    if off > total {
+                        return None;
+                    }
+                }
+                Self::parse_l4(buf, IpVersion::V6, next, off, total)
             }
             _ => None,
         }
@@ -94,6 +129,7 @@ impl Packet {
                 Some(Packet {
                     version,
                     transport: Transport::Tcp,
+                    proto,
                     l4,
                     payload: l4 + doff,
                     end,
@@ -106,6 +142,7 @@ impl Packet {
                 Some(Packet {
                     version,
                     transport: Transport::Udp,
+                    proto,
                     l4,
                     payload: l4 + 8,
                     end,
@@ -209,6 +246,33 @@ impl Packet {
         buf[o..o + 4].copy_from_slice(&seq.to_be_bytes());
     }
 
+    /// TCP flags byte. Only valid for TCP packets.
+    pub fn tcp_flags(&self, buf: &[u8]) -> u8 {
+        buf[self.l4 + 13]
+    }
+
+    pub fn set_tcp_flags(&self, buf: &mut [u8], flags: u8) {
+        buf[self.l4 + 13] = flags;
+    }
+
+    /// TCP acknowledgment number field.
+    pub fn set_tcp_ack(&self, buf: &mut [u8], ack: u32) {
+        let o = self.l4 + 8;
+        buf[o..o + 4].copy_from_slice(&ack.to_be_bytes());
+    }
+
+    /// Makes the TCP/UDP checksum wrong on purpose (call after
+    /// [`fill_checksums`](Self::fill_checksums)). Servers drop such packets,
+    /// many DPI boxes do not verify the checksum.
+    pub fn corrupt_l4_checksum(&self, buf: &mut [u8]) {
+        let off = match self.transport {
+            Transport::Tcp => self.l4 + 16,
+            Transport::Udp => self.l4 + 6,
+        };
+        let c = be16(buf, off);
+        put16(buf, off, c.wrapping_add(0x1d) | 1);
+    }
+
     /// Builds a new packet with the same IP/transport headers and a different
     /// payload. Length fields are fixed up; checksums are NOT (call [`finalize`]).
     pub fn with_payload(&self, buf: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -233,9 +297,9 @@ impl Packet {
                 put16(buf, 10, 0);
                 let c = checksum::finish(checksum::sum(&buf[..self.l4], 0));
                 put16(buf, 10, c);
-                (buf[9], checksum::sum(&buf[12..20], 0))
+                (self.proto, checksum::sum(&buf[12..20], 0))
             }
-            IpVersion::V6 => (buf[6], checksum::sum(&buf[8..40], 0)),
+            IpVersion::V6 => (self.proto, checksum::sum(&buf[8..40], 0)),
         };
         let csum_off = match self.transport {
             Transport::Tcp => self.l4 + 16,
@@ -315,5 +379,55 @@ mod tests {
         let q = Packet::parse(&out).unwrap();
         assert_eq!(q.payload(&out), b"xy");
         assert!(checksums_valid(&out));
+    }
+
+    /// Inserts an 8-byte IPv6 extension header of type `ext` after the fixed header.
+    fn with_v6_ext(pkt: &[u8], ext: u8) -> Vec<u8> {
+        let mut out = pkt[..40].to_vec();
+        let inner = pkt[6];
+        out[6] = ext;
+        let plen = u16::from_be_bytes([pkt[4], pkt[5]]) + 8;
+        out[4..6].copy_from_slice(&plen.to_be_bytes());
+        out.extend_from_slice(&[inner, 0, 1, 4, 0, 0, 0, 0]); // PadN option
+        out.extend_from_slice(&pkt[40..]);
+        out
+    }
+
+    #[test]
+    fn ipv6_extension_headers() {
+        let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let pkt = ipv6_tcp(src, dst, 50000, 443, 9, b"hello");
+        // Hop-by-hop and destination options are skipped.
+        for ext in [V6_HOP_BY_HOP, V6_DEST_OPTS] {
+            let e = with_v6_ext(&pkt, ext);
+            let p = Packet::parse(&e).unwrap();
+            assert_eq!((p.l4, p.proto), (48, PROTO_TCP));
+            assert_eq!(p.payload(&e), b"hello");
+            assert_eq!(p.dst_port(&e), 443);
+            // Checksums still use the real transport protocol.
+            let mut c = e.clone();
+            assert!(finalize(&mut c));
+            assert_eq!(c, e, "checksum unchanged by the extension header");
+        }
+        // Fragment and routing headers are not touched.
+        assert!(Packet::parse(&with_v6_ext(&pkt, 44)).is_none());
+        assert!(Packet::parse(&with_v6_ext(&pkt, 43)).is_none());
+        // Truncated extension header.
+        let mut bad = with_v6_ext(&pkt, V6_HOP_BY_HOP);
+        bad[41] = 200;
+        assert!(Packet::parse(&bad).is_none());
+    }
+
+    #[test]
+    fn tcp_flags_and_bad_checksum() {
+        let mut pkt = ipv4_tcp([10, 0, 0, 2], [1, 2, 3, 4], 1, 443, 0, b"x");
+        let p = Packet::parse(&pkt).unwrap();
+        assert_eq!(p.tcp_flags(&pkt), TCP_PSH | TCP_ACK);
+        p.set_tcp_flags(&mut pkt, TCP_PSH);
+        p.fill_checksums(&mut pkt);
+        assert!(checksums_valid(&pkt));
+        p.corrupt_l4_checksum(&mut pkt);
+        assert!(!checksums_valid(&pkt));
     }
 }

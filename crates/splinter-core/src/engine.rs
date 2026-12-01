@@ -7,13 +7,21 @@
 use crate::dns::{self, DnsNat, DNS_PORT};
 use crate::fake;
 use crate::http;
-use crate::packet::{self, Packet, Transport};
+use crate::packet::{self, Packet, Transport, TCP_ACK, TCP_RST, TCP_SYN};
 use crate::rng::XorShift;
-use crate::strategy::Strategy;
+use crate::strategy::{Desync, Fooling, Strategy, L7};
 use crate::tls;
 use crate::udp;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How far behind the real sequence number `badseq` decoys are placed.
+const BADSEQ_DELTA: u32 = 10_000;
+/// Servers whose hop count is remembered for `auto_ttl`.
+const HOPS_CAPACITY: usize = 8192;
+/// How long a learned hop count stays valid.
+const HOPS_MAX_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -43,6 +51,10 @@ pub struct Stats {
     pub dns_redirected: u64,
     pub dns_restored: u64,
     pub dns_doh: u64,
+    /// Connections that matched a chain rule instead of the base profile.
+    pub chain_matched: u64,
+    /// Decoys whose TTL came from a learned hop count.
+    pub auto_ttl_used: u64,
 }
 
 pub struct Engine {
@@ -52,11 +64,74 @@ pub struct Engine {
     fake_tls: Vec<u8>,
     fake_http: Vec<u8>,
     stats: Stats,
+    /// Routers between us and a server, learned from its SYN-ACK TTL.
+    hops: HashMap<IpAddr, (u8, Instant)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Tls,
     Http,
+}
+
+/// Initial TTLs used by common operating systems.
+const INITIAL_TTLS: [u8; 3] = [64, 128, 255];
+
+/// Number of routers a packet passed, given the TTL it arrived with.
+pub fn hops_from_ttl(observed: u8) -> u8 {
+    let initial = INITIAL_TTLS
+        .into_iter()
+        .find(|&t| t >= observed)
+        .unwrap_or(255);
+    initial - observed
+}
+
+/// Applies a desync profile's decoy fooling to a freshly built packet.
+fn fool(p: &Packet, pkt: &mut [u8], seq: u32, ttl: Option<u8>, d: &Desync) {
+    let badseq = d.fooling.contains(&Fooling::BadSeq);
+    p.set_tcp_seq(
+        pkt,
+        if badseq {
+            seq.wrapping_sub(BADSEQ_DELTA)
+        } else {
+            seq
+        },
+    );
+    if let Some(t) = ttl {
+        p.set_ttl(pkt, t);
+    }
+    if d.fooling.contains(&Fooling::NoAck) {
+        let flags = p.tcp_flags(pkt);
+        p.set_tcp_flags(pkt, flags & !TCP_ACK);
+        p.set_tcp_ack(pkt, 0);
+    }
+    packet::finalize(pkt);
+    if d.fooling.contains(&Fooling::BadSum) {
+        if let Some(q) = Packet::parse(pkt) {
+            q.corrupt_l4_checksum(pkt);
+        }
+    }
+}
+
+/// HTTP header tweaks that keep the length unchanged.
+fn tweak_http(data: &mut [u8], d: &Desync) {
+    let Some((name, value, host_len)) =
+        http::find_host_header(data).map(|(n, v, h)| (n, v, h.len()))
+    else {
+        return;
+    };
+    if d.host_case {
+        data[name..name + 4].copy_from_slice(b"hoSt");
+    }
+    if d.host_mix {
+        for (i, b) in data[value..value + host_len].iter_mut().enumerate() {
+            *b = if i % 2 == 0 {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            };
+        }
+    }
 }
 
 impl Engine {
@@ -76,7 +151,30 @@ impl Engine {
             fake_tls,
             fake_http,
             stats: Stats::default(),
+            hops: HashMap::new(),
         }
+    }
+
+    /// Learned router count to `ip`, if fresh.
+    pub fn hops_to(&self, ip: IpAddr, now: Instant) -> Option<u8> {
+        self.hops
+            .get(&ip)
+            .filter(|(_, t)| now.saturating_duration_since(*t) < HOPS_MAX_AGE)
+            .map(|(h, _)| *h)
+    }
+
+    /// Decoy TTL for a server: learned hops minus `auto_ttl`, else `fake_ttl`.
+    fn decoy_ttl(&mut self, d: &Desync, ip: IpAddr, now: Instant) -> Option<u8> {
+        if let Some(delta) = d.auto_ttl {
+            if let Some(h) = self.hops_to(ip, now) {
+                let t = h.saturating_sub(delta);
+                if t >= 1 {
+                    self.stats.auto_ttl_used += 1;
+                    return Some(t);
+                }
+            }
+        }
+        d.fake_ttl
     }
 
     pub fn strategy(&self) -> &Strategy {
@@ -92,13 +190,13 @@ impl Engine {
             return Verdict::Pass;
         };
         match (p.transport, dir) {
-            (Transport::Tcp, Direction::Outbound) => self.tcp_outbound(buf, &p),
+            (Transport::Tcp, Direction::Outbound) => self.tcp_outbound(buf, &p, now),
+            (Transport::Tcp, Direction::Inbound) => self.tcp_inbound(buf, &p, now),
             (Transport::Udp, Direction::Outbound) if p.dst_port(buf) == DNS_PORT => {
                 self.dns_outbound(buf, &p, now)
             }
-            (Transport::Udp, Direction::Outbound) => self.udp_outbound(buf, &p),
+            (Transport::Udp, Direction::Outbound) => self.udp_outbound(buf, &p, now),
             (Transport::Udp, Direction::Inbound) => self.dns_inbound(buf, &p, now),
-            _ => Verdict::Pass,
         }
     }
 
@@ -121,7 +219,24 @@ impl Engine {
         None
     }
 
-    fn tcp_outbound(&mut self, buf: &[u8], p: &Packet) -> Verdict {
+    /// Learns hop counts from SYN-ACKs (for `auto_ttl`). Never changes the packet.
+    fn tcp_inbound(&mut self, buf: &[u8], p: &Packet, now: Instant) -> Verdict {
+        let flags = p.tcp_flags(buf);
+        if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN | TCP_ACK {
+            if self.hops.len() >= HOPS_CAPACITY {
+                self.hops
+                    .retain(|_, (_, t)| now.saturating_duration_since(*t) < HOPS_MAX_AGE);
+                if self.hops.len() >= HOPS_CAPACITY {
+                    self.hops.clear();
+                }
+            }
+            self.hops
+                .insert(p.src_addr(buf), (hops_from_ttl(p.ttl(buf)), now));
+        }
+        Verdict::Pass
+    }
+
+    fn tcp_outbound(&mut self, buf: &[u8], p: &Packet, now: Instant) -> Verdict {
         if !self.strategy.tcp_enabled() {
             return Verdict::Pass;
         }
@@ -129,56 +244,103 @@ impl Engine {
             return Verdict::Pass;
         };
         let payload = p.payload(buf);
-        let (fake_payload, label) = match kind {
-            Kind::Tls => {
-                self.stats.tls_handled += 1;
-                (&self.fake_tls, tls::find_sni(payload).map(|(_, n)| n))
-            }
-            Kind::Http => {
-                self.stats.http_handled += 1;
-                (&self.fake_http, http::find_host(payload).map(|(_, h)| h))
-            }
+        let host = match kind {
+            Kind::Tls => tls::find_sni(payload),
+            Kind::Http => http::find_host(payload),
         };
-        log::debug!("{} -> {}", p.dst_addr(buf), label.unwrap_or("?"));
-
-        let mut out = Vec::with_capacity(3);
-        if let Some(ttl) = self.strategy.fake_ttl {
-            let mut f = p.with_payload(buf, fake_payload);
-            p.set_ttl(&mut f, ttl);
-            packet::finalize(&mut f);
-            out.push(f);
+        let l7 = match kind {
+            Kind::Tls => L7::Tls,
+            Kind::Http => L7::Http,
+        };
+        let (d, rule) = self
+            .strategy
+            .desync_for(l7, p.dst_port(buf), host.map(|(_, h)| h));
+        let rule = rule.to_string();
+        if !d.active() {
+            return Verdict::Pass;
         }
-
-        let mut n = self.strategy.split_at;
-        if self.strategy.split_at_sni {
-            if let Some((off, name)) = tls::find_sni(payload) {
-                n = off + name.len() / 2;
-            }
+        match kind {
+            Kind::Tls => self.stats.tls_handled += 1,
+            Kind::Http => self.stats.http_handled += 1,
         }
-        if n == 0 || n >= payload.len() {
-            let mut whole = buf[..p.end].to_vec();
-            packet::finalize(&mut whole);
-            out.push(whole);
-        } else {
-            let seq = p.tcp_seq(buf);
-            let mut head = p.with_payload(buf, &payload[..n]);
-            packet::finalize(&mut head);
-            let mut tail = p.with_payload(buf, &payload[n..]);
-            p.set_tcp_seq(&mut tail, seq.wrapping_add(n as u32));
-            packet::finalize(&mut tail);
-            if self.strategy.reverse {
-                out.push(tail);
-                out.push(head);
+        if !rule.is_empty() {
+            self.stats.chain_matched += 1;
+        }
+        let dst = p.dst_addr(buf);
+        log::debug!(
+            "{} -> {}{}",
+            dst,
+            host.map_or("?", |(_, h)| h),
+            if rule.is_empty() {
+                String::new()
             } else {
-                out.push(head);
-                out.push(tail);
+                format!(" [{rule}]")
+            }
+        );
+
+        let mut data = payload.to_vec();
+        if kind == Kind::Http {
+            tweak_http(&mut data, &d);
+        }
+        let cuts = d.cut_points(data.len(), host);
+        let ttl = self.decoy_ttl(&d, dst, now);
+        // A decoy must never reach the server: only send one when it is fooled.
+        let decoys = ttl.is_some() || !d.fooling.is_empty();
+        let repeats = usize::from(d.fake_repeats.max(1));
+        let seq = p.tcp_seq(buf);
+        let fake_payload = match kind {
+            Kind::Tls => &self.fake_tls,
+            Kind::Http => &self.fake_http,
+        };
+
+        let mut out = Vec::with_capacity(2 + cuts.len() * (1 + repeats));
+        if decoys {
+            for _ in 0..repeats {
+                let mut f = p.with_payload(buf, fake_payload);
+                fool(p, &mut f, seq, ttl, &d);
+                out.push(f);
             }
         }
+
+        // Segments [a, b) of the real payload.
+        let mut bounds = Vec::with_capacity(cuts.len() + 2);
+        bounds.push(0);
+        bounds.extend_from_slice(&cuts);
+        bounds.push(data.len());
+        let mut segments: Vec<Vec<Vec<u8>>> = Vec::with_capacity(bounds.len() - 1);
+        for w in bounds.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let mut group = Vec::with_capacity(1 + repeats);
+            if decoys && d.fake_split && !cuts.is_empty() {
+                // Same size and position as the real part, but decoy bytes.
+                let filler: Vec<u8> = (a..b)
+                    .map(|i| fake_payload[i % fake_payload.len().max(1)])
+                    .collect();
+                for _ in 0..repeats {
+                    let mut f = p.with_payload(buf, &filler);
+                    fool(p, &mut f, seq.wrapping_add(a as u32), ttl, &d);
+                    group.push(f);
+                }
+            }
+            let mut real = p.with_payload(buf, &data[a..b]);
+            p.set_tcp_seq(&mut real, seq.wrapping_add(a as u32));
+            packet::finalize(&mut real);
+            group.push(real);
+            segments.push(group);
+        }
+        if d.reverse {
+            segments.reverse();
+        }
+        out.extend(segments.into_iter().flatten());
         Verdict::Inject(out)
     }
 
-    fn udp_outbound(&mut self, buf: &[u8], p: &Packet) -> Verdict {
-        let Some(ttl) = self.strategy.fake_ttl.filter(|_| self.strategy.udp_fake) else {
+    fn udp_outbound(&mut self, buf: &[u8], p: &Packet, now: Instant) -> Verdict {
+        if !self.strategy.udp_fake_enabled() {
+            return Verdict::Pass;
+        }
+        let base = self.strategy.desync();
+        let Some(ttl) = self.decoy_ttl(&base, p.dst_addr(buf), now) else {
             return Verdict::Pass;
         };
         let payload = p.payload(buf);
@@ -585,6 +747,198 @@ mod tests {
             e.process(&other, Direction::Outbound, Instant::now()),
             Verdict::Pass
         );
+    }
+
+    fn engine(s: Strategy) -> Engine {
+        Engine::with_rng(s, &mut XorShift::new(5))
+    }
+
+    fn tls_pkt(payload: &[u8]) -> Vec<u8> {
+        ipv4_tcp(
+            [192, 168, 1, 10],
+            [93, 184, 216, 34],
+            50000,
+            443,
+            1000,
+            payload,
+        )
+    }
+
+    #[test]
+    fn multidisorder_cuts_at_every_position() {
+        let mut e = engine(Strategy::preset("multidisorder").unwrap());
+        let payload = hello(); // SNI "blocked.example"
+        let (off, _) = tls::find_sni(&payload).unwrap();
+        let out = injected(e.process(&tls_pkt(&payload), Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 3, "no decoys, three parts");
+        let parts: Vec<(u32, Vec<u8>)> = out
+            .iter()
+            .map(|o| {
+                let q = Packet::parse(o).unwrap();
+                (q.tcp_seq(o), q.payload(o).to_vec())
+            })
+            .collect();
+        // Sent last-to-first.
+        let mid = off + 3; // "blocked" -> middle at 3
+        assert_eq!(parts[2], (1000, payload[..1].to_vec()));
+        assert_eq!(parts[1], (1001, payload[1..mid].to_vec()));
+        assert_eq!(parts[0], (1000 + mid as u32, payload[mid..].to_vec()));
+        assert!(out.iter().all(|o| checksums_valid(o)));
+    }
+
+    #[test]
+    fn badseq_decoy_has_shifted_sequence() {
+        let mut e = engine(Strategy::preset("fake-badseq").unwrap());
+        let out = injected(e.process(&tls_pkt(&hello()), Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 3);
+        let f = Packet::parse(&out[0]).unwrap();
+        assert_eq!(f.tcp_seq(&out[0]), 1000u32.wrapping_sub(BADSEQ_DELTA));
+        assert_eq!(f.ttl(&out[0]), 128, "no TTL fooling");
+        assert!(checksums_valid(&out[0]));
+    }
+
+    #[test]
+    fn badsum_noack_and_repeats() {
+        let s = Strategy {
+            fake_ttl: None,
+            fooling: vec![Fooling::BadSum, Fooling::NoAck],
+            fake_repeats: 3,
+            ..Strategy::preset("turkey").unwrap()
+        };
+        let mut e = engine(s);
+        let out = injected(e.process(&tls_pkt(&hello()), Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 3 + 2);
+        for f in &out[..3] {
+            let q = Packet::parse(f).unwrap();
+            assert!(!checksums_valid(f), "decoy checksum is wrong on purpose");
+            assert_eq!(q.tcp_flags(f) & TCP_ACK, 0);
+        }
+        for r in &out[3..] {
+            assert!(checksums_valid(r));
+            assert_ne!(Packet::parse(r).unwrap().tcp_flags(r) & TCP_ACK, 0);
+        }
+    }
+
+    #[test]
+    fn fakedsplit_interleaves_decoys() {
+        let s = Strategy {
+            fake_split: true,
+            reverse: false,
+            ..Strategy::preset("turkey").unwrap()
+        };
+        let mut e = engine(s);
+        let payload = hello();
+        let out = injected(e.process(&tls_pkt(&payload), Direction::Outbound, Instant::now()));
+        // full decoy, (decoy, real) x 2
+        assert_eq!(out.len(), 5);
+        let info: Vec<(u8, u32, usize)> = out
+            .iter()
+            .map(|o| {
+                let q = Packet::parse(o).unwrap();
+                (q.ttl(o), q.tcp_seq(o), q.payload(o).len())
+            })
+            .collect();
+        assert_eq!(info[1], (5, 1000, 2));
+        assert_eq!(info[2], (128, 1000, 2));
+        assert_eq!(info[3], (5, 1002, payload.len() - 2));
+        assert_eq!(info[4], (128, 1002, payload.len() - 2));
+        assert_ne!(
+            Packet::parse(&out[3]).unwrap().payload(&out[3]),
+            &payload[2..]
+        );
+    }
+
+    #[test]
+    fn auto_ttl_learns_from_syn_ack() {
+        let mut e = engine(Strategy {
+            fake_ttl: None,
+            ..Strategy::preset("autottl").unwrap()
+        });
+        let now = Instant::now();
+        // Unknown server, no fallback TTL, no other fooling: no decoy at all.
+        let out = injected(e.process(&tls_pkt(&hello()), Direction::Outbound, now));
+        assert_eq!(out.len(), 2);
+        // SYN-ACK from the server arriving with TTL 52 (64 - 12 routers).
+        let mut sa = ipv4_tcp([93, 184, 216, 34], [192, 168, 1, 10], 443, 50000, 0, b"");
+        let q = Packet::parse(&sa).unwrap();
+        q.set_tcp_flags(&mut sa, TCP_SYN | TCP_ACK);
+        sa[8] = 52;
+        assert!(packet::finalize(&mut sa));
+        assert_eq!(e.process(&sa, Direction::Inbound, now), Verdict::Pass);
+        assert_eq!(e.hops_to("93.184.216.34".parse().unwrap(), now), Some(12));
+        let out = injected(e.process(&tls_pkt(&hello()), Direction::Outbound, now));
+        assert_eq!(out.len(), 3);
+        assert_eq!(Packet::parse(&out[0]).unwrap().ttl(&out[0]), 11);
+        assert_eq!(e.stats().auto_ttl_used, 1);
+        // Expired entries are ignored.
+        assert_eq!(
+            e.hops_to(
+                "93.184.216.34".parse().unwrap(),
+                now + HOPS_MAX_AGE + Duration::from_secs(1)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn hop_estimation() {
+        assert_eq!(hops_from_ttl(64), 0);
+        assert_eq!(hops_from_ttl(52), 12);
+        assert_eq!(hops_from_ttl(116), 12);
+        assert_eq!(hops_from_ttl(240), 15);
+    }
+
+    #[test]
+    fn http_host_tweaks_keep_length() {
+        let s = Strategy {
+            split_at: 0,
+            fake_ttl: None,
+            host_case: true,
+            host_mix: true,
+            ..Strategy::preset("turkey").unwrap()
+        };
+        let mut e = engine(s);
+        let req = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
+        let pkt = ipv4_tcp([192, 168, 1, 10], [1, 1, 1, 1], 50001, 80, 7, req);
+        let out = injected(e.process(&pkt, Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 1);
+        let q = Packet::parse(&out[0]).unwrap();
+        assert_eq!(
+            q.payload(&out[0]),
+            b"GET / HTTP/1.1\r\nhoSt: BlOcKeD.ExAmPlE\r\n\r\n"
+        );
+        assert!(checksums_valid(&out[0]));
+    }
+
+    #[test]
+    fn chain_rule_overrides_base() {
+        let mut e = engine(Strategy::preset("chain").unwrap());
+        let discord = fake::client_hello("gateway.discord.gg", &mut XorShift::new(3));
+        let out = injected(e.process(&tls_pkt(&discord), Direction::Outbound, Instant::now()));
+        // 2 badseq+ttl decoys + 3 parts
+        assert_eq!(out.len(), 5);
+        assert_eq!(e.stats().chain_matched, 1);
+        let other = injected(e.process(&tls_pkt(&hello()), Direction::Outbound, Instant::now()));
+        assert_eq!(other.len(), 3, "base turkey profile");
+        assert_eq!(e.stats().chain_matched, 1);
+    }
+
+    #[test]
+    fn ipv6_with_extension_header_is_handled() {
+        let src: Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8::443".parse().unwrap();
+        let plain = ipv6_tcp(src, dst, 50000, 443, 5, &hello());
+        let mut pkt = plain[..40].to_vec();
+        pkt[6] = 0; // hop-by-hop
+        let plen = u16::from_be_bytes([plain[4], plain[5]]) + 8;
+        pkt[4..6].copy_from_slice(&plen.to_be_bytes());
+        pkt.extend_from_slice(&[packet::PROTO_TCP, 0, 1, 4, 0, 0, 0, 0]);
+        pkt.extend_from_slice(&plain[40..]);
+        assert!(packet::finalize(&mut pkt));
+        let out = injected(turkey().process(&pkt, Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|o| checksums_valid(o)));
+        assert_eq!(Packet::parse(&out[0]).unwrap().ttl(&out[0]), 5);
     }
 
     #[test]

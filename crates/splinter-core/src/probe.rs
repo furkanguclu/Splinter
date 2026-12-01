@@ -12,7 +12,7 @@
 use crate::fake;
 use crate::rng::XorShift;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
 /// Sites tried by default. The first entries are known-good controls used
@@ -83,6 +83,8 @@ pub struct ProbeConfig {
     pub timeout: Duration,
     /// Clean resolvers, tried in order.
     pub resolvers: Vec<SocketAddr>,
+    /// Probe over IPv6 (AAAA records) instead of IPv4.
+    pub ipv6: bool,
 }
 
 impl Default for ProbeConfig {
@@ -94,12 +96,21 @@ impl Default for ProbeConfig {
                 SocketAddr::from(([77, 88, 8, 1], 1253)),
                 SocketAddr::from(([1, 1, 1, 1], 53)),
             ],
+            ipv6: false,
         }
     }
 }
 
+pub const TYPE_A: u16 = 1;
+pub const TYPE_AAAA: u16 = 28;
+
 /// Builds a DNS query for an A record.
 pub fn build_query(host: &str, txid: u16) -> Vec<u8> {
+    build_query_type(host, txid, TYPE_A)
+}
+
+/// Builds a DNS query for `qtype` (A or AAAA).
+pub fn build_query_type(host: &str, txid: u16, qtype: u16) -> Vec<u8> {
     let mut q = Vec::with_capacity(32 + host.len());
     q.extend_from_slice(&txid.to_be_bytes());
     q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -107,7 +118,9 @@ pub fn build_query(host: &str, txid: u16) -> Vec<u8> {
         q.push(label.len() as u8);
         q.extend_from_slice(label.as_bytes());
     }
-    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&[0, 1]);
     q
 }
 
@@ -126,6 +139,18 @@ fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
 
 /// Extracts A records from a DNS response with the given transaction id.
 pub fn parse_a_records(p: &[u8], txid: u16) -> Option<Vec<Ipv4Addr>> {
+    parse_records(p, txid).map(|v| {
+        v.into_iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(_) => None,
+            })
+            .collect()
+    })
+}
+
+/// Extracts A and AAAA records from a DNS response with the given transaction id.
+pub fn parse_records(p: &[u8], txid: u16) -> Option<Vec<IpAddr>> {
     if p.len() < 12 || u16::from_be_bytes([p[0], p[1]]) != txid || p[2] & 0x80 == 0 {
         return None;
     }
@@ -143,8 +168,14 @@ pub fn parse_a_records(p: &[u8], txid: u16) -> Option<Vec<Ipv4Addr>> {
         let len = usize::from(u16::from_be_bytes([hdr[8], hdr[9]]));
         i += 10;
         let data = p.get(i..i + len)?;
-        if ty == 1 && len == 4 {
-            out.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        if ty == TYPE_A && len == 4 {
+            out.push(IpAddr::V4(Ipv4Addr::new(
+                data[0], data[1], data[2], data[3],
+            )));
+        } else if ty == TYPE_AAAA && len == 16 {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(data);
+            out.push(IpAddr::V6(Ipv6Addr::from(a)));
         }
         i += len;
     }
@@ -157,10 +188,32 @@ pub fn resolve_with(
     resolver: SocketAddr,
     timeout: Duration,
 ) -> io::Result<Vec<Ipv4Addr>> {
-    let sock = UdpSocket::bind(("0.0.0.0", 0))?;
+    resolve_type_with(host, resolver, timeout, TYPE_A).map(|v| {
+        v.into_iter()
+            .filter_map(|ip| match ip {
+                IpAddr::V4(a) => Some(a),
+                IpAddr::V6(_) => None,
+            })
+            .collect()
+    })
+}
+
+/// Resolves `host` to addresses of `qtype` (A or AAAA) using a specific resolver.
+pub fn resolve_type_with(
+    host: &str,
+    resolver: SocketAddr,
+    timeout: Duration,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
+    let bind: SocketAddr = if resolver.is_ipv6() {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    };
+    let sock = UdpSocket::bind(bind)?;
     sock.set_read_timeout(Some(timeout))?;
     let txid = (XorShift::from_time().next_u64() & 0xffff) as u16;
-    sock.send_to(&build_query(host, txid), resolver)?;
+    sock.send_to(&build_query_type(host, txid, qtype), resolver)?;
     let mut buf = [0u8; 1500];
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -168,15 +221,80 @@ pub fn resolve_with(
         if from != resolver {
             continue;
         }
-        if let Some(ips) = parse_a_records(&buf[..n], txid) {
+        if let Some(mut ips) = parse_records(&buf[..n], txid) {
+            ips.retain(|ip| ip.is_ipv6() == (qtype == TYPE_AAAA));
             return if ips.is_empty() {
-                Err(io::Error::new(io::ErrorKind::NotFound, "no A record"))
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    if qtype == TYPE_AAAA {
+                        "no AAAA record"
+                    } else {
+                        "no A record"
+                    },
+                ))
             } else {
                 Ok(ips)
             };
         }
     }
     Err(io::Error::new(io::ErrorKind::TimedOut, "DNS timeout"))
+}
+
+/// Resolves to an IPv6 address through the configured clean resolvers
+/// (AAAA queries, sent over whatever transport the resolver uses).
+pub fn resolve_v6(host: &str, cfg: &ProbeConfig) -> Result<Ipv6Addr, String> {
+    let mut last = String::from("no resolver");
+    for r in &cfg.resolvers {
+        match resolve_type_with(host, *r, Duration::from_secs(2), TYPE_AAAA) {
+            Ok(ips) => {
+                if let Some(IpAddr::V6(a)) = ips.first() {
+                    return Ok(*a);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e.to_string()),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    use std::net::ToSocketAddrs;
+    if let Ok(mut addrs) = (host, 443).to_socket_addrs() {
+        if let Some(IpAddr::V6(a)) = addrs.find(|a| a.is_ipv6()).map(|a| a.ip()) {
+            return Ok(a);
+        }
+    }
+    Err(last)
+}
+
+/// Resolves to an address of the family selected by `cfg.ipv6`.
+pub fn resolve_any(host: &str, cfg: &ProbeConfig) -> Result<IpAddr, String> {
+    if cfg.ipv6 {
+        resolve_v6(host, cfg).map(IpAddr::V6)
+    } else {
+        resolve(host, cfg).map(IpAddr::V4)
+    }
+}
+
+/// True if this machine has a route to the IPv6 internet. Sends nothing:
+/// connecting a UDP socket only picks a source address.
+pub fn has_ipv6() -> bool {
+    let target: SocketAddr = (
+        Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+        53,
+    )
+        .into();
+    UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        .and_then(|s| {
+            s.connect(target)?;
+            s.local_addr()
+        })
+        .is_ok_and(|a| match a.ip() {
+            IpAddr::V6(v6) => is_global_v6(v6),
+            IpAddr::V4(_) => false,
+        })
+}
+
+/// Global unicast (2000::/3), which excludes link-local, ULA and loopback.
+pub fn is_global_v6(a: Ipv6Addr) -> bool {
+    a.segments()[0] & 0xe000 == 0x2000
 }
 
 /// Resolves through the configured clean resolvers.
@@ -254,13 +372,13 @@ pub fn probe_tls(host: &str, ip: IpAddr, timeout: Duration) -> Outcome {
     }
 }
 
-/// Resolves and probes one site.
+/// Resolves and probes one site (over IPv6 if `cfg.ipv6`).
 pub fn probe_site(host: &str, cfg: &ProbeConfig) -> SiteResult {
-    match resolve(host, cfg) {
+    match resolve_any(host, cfg) {
         Ok(ip) => SiteResult {
             host: host.to_string(),
-            ip: Some(IpAddr::V4(ip)),
-            outcome: probe_tls(host, IpAddr::V4(ip), cfg.timeout),
+            ip: Some(ip),
+            outcome: probe_tls(host, ip, cfg.timeout),
         },
         Err(e) => SiteResult {
             host: host.to_string(),
@@ -334,6 +452,39 @@ mod tests {
         );
         assert!(parse_a_records(&r, 8).is_none(), "wrong txid");
         assert!(parse_a_records(&r[..r.len() - 3], 7).is_none(), "truncated");
+    }
+
+    #[test]
+    fn parses_aaaa_records() {
+        let q = build_query_type("v6.example", 9, TYPE_AAAA);
+        assert_eq!(&q[q.len() - 4..], &[0, 28, 0, 1]);
+        let mut r = q.clone();
+        r[2] = 0x81;
+        r[3] = 0x80;
+        r[7] = 2;
+        r.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
+        r.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        let all = parse_records(&r, 9).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+                "1.2.3.4".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(
+            parse_a_records(&r, 9).unwrap(),
+            vec![Ipv4Addr::new(1, 2, 3, 4)]
+        );
+    }
+
+    #[test]
+    fn global_v6() {
+        assert!(is_global_v6("2a02:6b8::feed:ff".parse().unwrap()));
+        assert!(!is_global_v6("fe80::1".parse().unwrap()));
+        assert!(!is_global_v6("fd00::1".parse().unwrap()));
+        assert!(!is_global_v6("::1".parse().unwrap()));
     }
 
     #[test]

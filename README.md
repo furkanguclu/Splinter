@@ -40,8 +40,17 @@ with a focus on being **dead simple** (one toggle) and **safe for games** (game 
 ## Features
 
 - **One toggle.** A small app in the style of a VPN client, with a tray icon. No settings needed.
+- **English and Turkish, light and dark.** Follows the Windows language by default; switch any time at the top of the window.
 - **Works in the background.** A Windows service keeps it running when the window is closed and, if you want, starts it with Windows.
-- **Finds what works on your ISP.** *Find the best settings* tests a dozen methods against blocked sites and keeps the lightest one that works.
+  The app itself can open quietly in the tray when you sign in, without a UAC prompt.
+- **Reconnects by itself.** If the packet engine or the service stops unexpectedly, it is restarted automatically.
+- **Follows you between networks.** Switch from Wi-Fi to cable (or to another Wi-Fi) and Splinter uses the settings it
+  found for that network, or searches new ones automatically.
+- **Finds what works on your ISP.** *Find the best settings* tests about twenty methods against blocked sites and keeps the lightest one that works.
+- **zapret-style techniques and chains.** Multi-position splits (`multisplit` / `multidisorder`), decoys with a wrong
+  sequence number or checksum, automatic decoy TTL, decoys before every part (`fakedsplit`), HTTP header tricks, and
+  per-site *chains* that use a different method for, say, Discord than for everything else.
+- **IPv6.** Packets with IPv6 extension headers are handled, `splinter test -6` and the finder test IPv6 too, and DNS-over-HTTPS falls back to IPv6 resolvers.
 - **Encrypted DNS for the whole system.** Every DNS query is answered over HTTPS (Cloudflare, Google or Quad9, whichever responds), with a plain-DNS fallback.
 - **Discord, including voice.** Also handles QUIC (HTTP/3) and Discord's voice connection setup.
 - **Game safe.** Only a handful of specific packets are ever inspected; all other traffic stays in the kernel.
@@ -67,8 +76,12 @@ Windows 10 or 11, 64-bit. If you used GoodbyeDPI, the app notices and offers to 
 | | |
 |---|---|
 | **Big toggle** | Connect / disconnect. |
+| **EN / TR, sun / moon** (top right) | Interface language and light / dark theme. |
 | **Connect when Windows starts** | Starts the Splinter service at boot. |
-| **Find the best settings for my ISP** | Runs the strategy finder and saves the result to `splinter.toml` next to the exe. |
+| **Open quietly in the tray** | Shows the tray icon when you sign in, with no window and no UAC prompt (a Task Scheduler task). |
+| **Reconnect automatically** | Restarts the engine if it stops unexpectedly (on by default). |
+| **New network: find settings again** | On a network Splinter has not seen, runs the finder automatically (on by default). |
+| **Find the best settings for my ISP** | Runs the strategy finder and saves the result to `splinter.toml` and for the current network. |
 | **Close button** | Hides to the tray. Right-click the tray icon to connect, disconnect or quit. |
 
 Quitting the app does not disconnect you: the service keeps running until you turn the toggle off.
@@ -78,9 +91,10 @@ Quitting the app does not disconnect you: the service keeps running until you tu
 The same exe works from a terminal (as Administrator, except `test`):
 
 ```text
-splinter                  open the app
-splinter test [SITES...]  check which sites open right now
+splinter                  open the app (gui --tray: start hidden in the tray)
+splinter test [SITES...]  check which sites open right now (-6: over IPv6)
 splinter find             find the best method and save it to splinter.toml
+splinter networks         list networks with saved settings (--forget: clear them)
 splinter install          install and start the service (--no-autostart: not at boot)
 splinter start | stop     start or stop the service
 splinter uninstall        stop and remove the service
@@ -95,8 +109,14 @@ splinter presets          list presets
 |---|---|
 | `-p, --preset <NAME>` | Start from a preset instead of `splinter.toml` |
 | `--split <N>` / `--split-sni` | Split after N bytes, or inside the TLS server name |
+| `--split-pos <LIST>` | Split at several positions, e.g. `1,midsld` (see below) |
 | `--no-reverse` | Send split parts in normal order |
-| `--fake-ttl <TTL>` / `--no-fake` | TTL of the decoy packets, or disable them |
+| `--fake-ttl <TTL>` / `--no-fake` | TTL of the decoy packets, or disable all decoys |
+| `--auto-ttl <DELTA>` | Decoy TTL = hops to the server minus DELTA, learned per server |
+| `--fooling <LIST>` | Extra decoy fooling: `badseq`, `badsum`, `noack` |
+| `--fake-repeats <N>` | Send every decoy N times |
+| `--fake-split` | A decoy of the same size before every split part |
+| `--host-case` / `--host-mix` | HTTP: `hoSt:` header, mixed-case host name |
 | `--fake-host <HOST>` | Host name inside decoy requests |
 | `--doh <URL>` / `--no-doh` | DoH resolver(s), or plain DNS redirect instead |
 | `--dns-addr`, `--dns-port`, `--dnsv6-addr`, `--dnsv6-port` | Plain DNS fallback resolver |
@@ -115,7 +135,38 @@ splinter presets          list presets
 | `turkey` *(default)* | 2-byte reversed split, TTL 5 decoys (TCP, QUIC, Discord voice), DoH with Yandex `77.88.8.8:1253` as fallback |
 | `turkey-nofake` | Same without decoys |
 | `turkey-plaindns` | Same as `turkey`, but plain DNS redirect to `77.88.8.8:1253` instead of DoH (the classic GoodbyeDPI-Turkey setup) |
+| `multidisorder` | Split at byte 1 and in the middle of the domain, parts sent last-to-first, no decoys |
+| `fake-badseq` | 2-byte reversed split + decoys with a wrong sequence number (no TTL tuning needed) |
+| `autottl` | 2-byte reversed split + decoys whose TTL is picked per server |
+| `chain` | `turkey` for most sites, a heavier fake + multidisorder chain for Discord and Roblox (experimental) |
 | `dns-only` | Only encrypted DNS |
+
+### Strategy chains and split positions
+
+`splinter.toml` can hold a chain of rules, like zapret's `--new` profiles. The first rule whose `hosts` (suffix match),
+`ports` and `protocols` (`tls`, `http`) match a connection decides how it is handled; other connections use the
+top-level settings.
+
+```toml
+split_at = 2
+reverse = true
+fake_ttl = 5
+
+[[chain]]
+name = "discord"
+hosts = ["discord.com", "discord.gg", "discordapp.com"]
+protocols = ["tls"]
+
+[chain.desync]
+split_pos = ["1", "midsld"]   # number, host, midhost, endhost, sld, midsld, each with optional +N / -N
+reverse = true
+fake_ttl = 5
+fooling = ["badseq"]          # badseq, badsum, noack
+fake_repeats = 2
+```
+
+Settings found per network are kept in `splinter-networks.toml`, app preferences in `splinter-app.toml`; both sit
+next to the exe. Order of use: the profile for the current network, else `splinter.toml`, else `turkey`.
 
 The defaults are tuned for Turkey, where Splinter was first tested, but the techniques are generic. On other
 networks, run *Find the best settings*; contributions of presets for other countries are welcome.
@@ -129,7 +180,9 @@ Windows network stack, change them and put them back. In short:
 |---|---|
 | **TCP split** | The first TLS/HTTP packet is cut in two (after 2 bytes, or inside the site name), so the name is never whole in one packet. |
 | **Reverse order** | The second piece is sent first. Servers reassemble it, many DPI boxes do not. |
+| **Multi-split** | The request can be cut at several places (byte 1, the host name, the middle of the domain...), in order or last-to-first. |
 | **Decoy packet** | A fake request for a harmless site is sent first with a low TTL: it reaches the DPI box but expires before the server. |
+| **Decoy fooling** | Instead of (or with) a low TTL, decoys can carry a wrong sequence number or checksum, or no ACK, so the server ignores them. With *auto TTL* the TTL is chosen per server from the hop count seen in its SYN-ACK. |
 | **UDP decoys** | The same for the first QUIC packet and Discord's voice "IP discovery" packet. |
 | **Encrypted DNS** | DNS queries are answered locally over DNS-over-HTTPS, so they cannot be read or poisoned. |
 
@@ -139,7 +192,8 @@ Details: [docs/how-it-works.md](docs/how-it-works.md). About Encrypted Client He
 
 Splinter only ever looks at:
 
-- outgoing TCP packets to ports 80/443 that **start** a TLS or HTTP request,
+- outgoing TCP packets to ports 80/443 (plus ports you add to chain rules) that **start** a TLS or HTTP request,
+- incoming SYN-ACKs from those ports, only when *auto TTL* is used (they are passed on unchanged),
 - outgoing DNS queries (UDP 53),
 - the first QUIC packet of a connection (UDP 443),
 - Discord's 74-byte voice "IP discovery" packet.

@@ -8,6 +8,9 @@
 
 # Local settings and logs written next to the exe
 splinter.toml
+splinter-app.toml
+splinter-networks.toml
+splinter-status.txt
 splinter.log
 
 # Editors / OS
