@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
 ### Added
 - Turkish and English interface (follows the Windows language, switchable), light and dark theme.
 - *Open quietly in the tray*: the app starts hidden in the tray at sign-in through a Task Scheduler task, with no UAC
@@ -45,5 +47,6 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - First version: WinDivert packet loop, 2-byte reversed TCP split, TTL decoy, DNS redirect to a resolver on a
   non-standard port, `turkey` preset matching the GoodbyeDPI-Turkey setup.
 
-[Unreleased]: https://github.com/furkanguclu/Splinter/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/furkanguclu/Splinter/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/furkanguclu/Splinter/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/furkanguclu/Splinter/releases/tag/v0.2.0
