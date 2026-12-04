@@ -40,7 +40,7 @@ jobs:
           $wd = "windivert/WinDivert-$env:WINDIVERT_VERSION-A"
           Copy-Item target/release/splinter.exe, "$wd/x64/WinDivert.dll", "$wd/x64/WinDivert64.sys" $dir
           Copy-Item "$wd/LICENSE" "$dir/WinDivert-LICENSE.txt"
-          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.md, CHANGELOG.md $dir
+          Copy-Item README.md, README.tr.md, LICENSE-MIT, LICENSE-APACHE, THIRD_PARTY_NOTICES.md, CHANGELOG.md $dir
           Compress-Archive $dir "$dir.zip"
           (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower() + "  $dir.zip" | Out-File -Encoding ascii "$dir.zip.sha256"
 

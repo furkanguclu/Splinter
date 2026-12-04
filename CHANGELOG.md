@@ -3,6 +3,15 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.2.4] - 2026-12-04
+
+### Added
+- Turkish documentation (`README.tr.md`) and English/Turkish app screenshots in the README.
+
+### Fixed
+- Moving or updating `splinter.exe` into a new folder no longer fails with `os error 2` (`The system cannot find the file specified`) or silently starts an older copy: starting the service now updates the Windows service path (keeping the *Connect when Windows starts* setting) and the sign-in tray task to the running executable, stopping an older running copy first if needed.
+- Clear English/Turkish message when `WinDivert.dll` or `WinDivert64.sys` is missing next to `splinter.exe` (for example when started straight from inside a `.zip` archive).
+
 ## [0.2.3] - 2026-12-04
 
 ### Changed
@@ -82,6 +91,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - First version: WinDivert packet loop, 2-byte reversed TCP split, TTL decoy, DNS redirect to a resolver on a
   non-standard port, `turkey` preset matching the GoodbyeDPI-Turkey setup.
 
+[0.2.4]: https://github.com/furkanguclu/Splinter/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/furkanguclu/Splinter/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/furkanguclu/Splinter/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/furkanguclu/Splinter/compare/v0.2.0...v0.2.1

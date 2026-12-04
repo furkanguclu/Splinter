@@ -16,10 +16,15 @@
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License">
 </p>
 
-<!--
-  Screenshot: add a PNG of the app window to docs/images/app.png and uncomment.
-  <p align="center"><img src="docs/images/app.png" alt="Splinter app" width="320"></p>
--->
+<p align="center">
+  <b>English</b> · <a href="README.tr.md">Türkçe</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/app-en.png" alt="Splinter app (English)" width="280">
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/images/app-tr.png" alt="Splinter app (Turkish)" width="280">
+</p>
 
 ---
 

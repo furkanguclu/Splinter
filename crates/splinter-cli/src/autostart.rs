@@ -93,6 +93,14 @@ fn task_xml(exe: &str, dir: &str, user: &str) -> String {
     )
 }
 
+/// If the sign-in task is enabled, updates it to point at this `splinter.exe`.
+pub fn refresh_if_enabled() -> Result<()> {
+    if enabled() {
+        set(true)?;
+    }
+    Ok(())
+}
+
 /// Creates or removes the sign-in task.
 pub fn set(on: bool) -> Result<()> {
     if !on {

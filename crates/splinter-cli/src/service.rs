@@ -9,6 +9,7 @@ use crate::settings::{self, Source, SvcPhase};
 use anyhow::{Context, Result};
 use splinter_core::Strategy;
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -89,8 +90,66 @@ pub fn auto_start() -> bool {
         .is_some_and(|c| c.start_type == ServiceStartType::AutoStart)
 }
 
+/// Fails fast if `WinDivert.dll` or `WinDivert64.sys` is missing next to `splinter.exe`.
+pub fn check_driver_files() -> Result<()> {
+    let dir = config::exe_dir();
+    let missing = splinter_windivert::missing_files(&dir);
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "{} not found next to splinter.exe ({}). Extract the whole ZIP folder and keep splinter.exe, WinDivert.dll and WinDivert64.sys together",
+            missing.join(" and "),
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Extracts the executable path from `QUERY_SERVICE_CONFIGW::lpBinaryPathName`
+/// (e.g. `"C:\Program Files\Splinter\splinter.exe" service-run`).
+fn service_exe(binary_path_name: &Path) -> PathBuf {
+    let raw = binary_path_name.to_string_lossy();
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return PathBuf::from(&rest[..end]);
+        }
+    }
+    if let Some(exe) = s.strip_suffix(" service-run") {
+        return PathBuf::from(exe.trim());
+    }
+    PathBuf::from(s.split_whitespace().next().unwrap_or(s))
+}
+
+fn same_exe(a: &Path, b: &Path) -> bool {
+    if !a.is_file() || !b.is_file() {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => {
+            ca.to_string_lossy().to_lowercase() == cb.to_string_lossy().to_lowercase()
+        }
+        _ => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
+    }
+}
+
+/// True if the installed service's binary path points at this `splinter.exe`.
+pub fn points_to_current_exe() -> bool {
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    manager(false)
+        .ok()
+        .and_then(|m| {
+            m.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG)
+                .ok()
+        })
+        .and_then(|s| s.query_config().ok())
+        .is_some_and(|c| same_exe(&service_exe(&c.executable_path), &cur))
+}
+
 /// Creates or updates the service so it points at this splinter.exe.
 pub fn install(auto_start: bool) -> Result<()> {
+    check_driver_files()?;
     let m = manager(true)?;
     let info = info(auto_start)?;
     let svc = match m.open_service(SERVICE_NAME, ServiceAccess::all()) {
@@ -105,6 +164,9 @@ pub fn install(auto_start: bool) -> Result<()> {
     };
     let _ = svc.set_description(DESCRIPTION);
     set_recovery(&svc);
+    if let Err(e) = crate::autostart::refresh_if_enabled() {
+        log::warn!("could not update the sign-in task path: {e:#}");
+    }
     Ok(())
 }
 
@@ -158,8 +220,17 @@ fn wait_for(target: State, timeout: Duration) -> bool {
 }
 
 pub fn start() -> Result<()> {
+    check_driver_files()?;
     if state() == State::NotInstalled {
         install(false)?;
+    } else if !points_to_current_exe() {
+        // Splinter was moved or updated in another folder: point the existing
+        // service (and sign-in tray task, if enabled) at this exe, keeping the
+        // user's "start with Windows" setting.
+        let keep_auto = auto_start();
+        log::info!("updating the Splinter service path to this executable");
+        stop()?;
+        install(keep_auto)?;
     }
     let m = manager(false)?;
     // Services installed by older versions get the recovery settings too.
@@ -522,4 +593,46 @@ fn run_service() -> Result<()> {
     log::info!("service stopped");
     handle.set_service_status(status(ServiceState::Stopped, 0))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_service_binary_path_variants() {
+        assert_eq!(
+            service_exe(Path::new(r"C:\Apps\Splinter\splinter.exe service-run")),
+            PathBuf::from(r"C:\Apps\Splinter\splinter.exe")
+        );
+        assert_eq!(
+            service_exe(Path::new(
+                r#""C:\Program Files\Splinter\splinter.exe" service-run"#
+            )),
+            PathBuf::from(r"C:\Program Files\Splinter\splinter.exe")
+        );
+        assert_eq!(
+            service_exe(Path::new(
+                r#""C:\İndirilenler\splinter 0.2.4\splinter.exe" service-run"#
+            )),
+            PathBuf::from(r"C:\İndirilenler\splinter 0.2.4\splinter.exe")
+        );
+        assert_eq!(
+            service_exe(Path::new(r"C:\My Folder\splinter.exe service-run")),
+            PathBuf::from(r"C:\My Folder\splinter.exe")
+        );
+        assert_eq!(
+            service_exe(Path::new(r#""C:\Splinter\splinter.exe""#)),
+            PathBuf::from(r"C:\Splinter\splinter.exe")
+        );
+    }
+
+    #[test]
+    fn compares_existing_and_missing_exe_paths() {
+        let cur = std::env::current_exe().unwrap();
+        assert!(same_exe(&cur, &cur));
+        let missing = cur.with_file_name("does-not-exist-splinter.exe");
+        assert!(!same_exe(&missing, &cur));
+        assert!(!same_exe(&cur, &missing));
+    }
 }

@@ -84,6 +84,8 @@ enum Cmd {
     Find,
     /// The service died and Windows did not bring it back: start it again.
     Reconnect,
+    /// A service from an older folder is running: switch it to this exe.
+    RelocateRunning,
 }
 
 enum UiMsg {
@@ -214,6 +216,17 @@ fn set_busy(shared: &Mutex<Shared>, ctx: &egui::Context, busy: Option<&str>) {
     ctx.request_repaint();
 }
 
+fn check_driver_files(t: &Texts) -> anyhow::Result<()> {
+    let missing = splinter_windivert::missing_files(&config::exe_dir());
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "{}",
+        t.missing_driver.replace("{files}", &missing.join(", "))
+    ))
+}
+
 fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     for cmd in rx {
         let t = texts_of(&shared);
@@ -222,18 +235,18 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
                 let running = matches!(
                     service::state(),
                     service::State::Running | service::State::Starting
-                );
+                ) && service::points_to_current_exe();
                 if running {
                     set_busy(&shared, &ctx, Some(t.disconnecting));
                     service::stop()
                 } else if service::goodbyedpi_running() {
                     Err(anyhow!(t.goodbye_error))
+                } else if let Err(e) = check_driver_files(t) {
+                    Err(e)
                 } else {
                     shared.lock().unwrap().connecting = true;
                     set_busy(&shared, &ctx, Some(t.connecting));
                     let first_time = service::state() == service::State::NotInstalled;
-                    // First connect: install the service, starting with Windows
-                    // unless that was switched off before.
                     // First connect: start with Windows by default, like most VPN apps.
                     let r = if first_time {
                         service::install_first()
@@ -245,13 +258,19 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
             }
             Cmd::Reconnect => {
                 set_busy(&shared, &ctx, Some(t.reconnecting));
-                let r = service::start();
+                let r = check_driver_files(t).and_then(|_| service::start());
                 if r.is_ok() {
                     shared.lock().unwrap().note = Some(t.auto_reconnected.to_string());
                 }
                 r
             }
-            Cmd::SetAutostart(on) => service::set_auto_start(on),
+            Cmd::RelocateRunning => {
+                set_busy(&shared, &ctx, Some(t.reconnecting));
+                check_driver_files(t).and_then(|_| service::start())
+            }
+            Cmd::SetAutostart(on) => {
+                check_driver_files(t).and_then(|_| service::set_auto_start(on))
+            }
             Cmd::SetTrayAtLogin(on) => {
                 let r = autostart::set(on);
                 shared.lock().unwrap().tray_task = autostart::enabled();
@@ -277,6 +296,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
 }
 
 fn run_finder(shared: &Mutex<Shared>, ctx: &egui::Context, t: &Texts) -> anyhow::Result<()> {
+    check_driver_files(t)?;
     if service::goodbyedpi_running() {
         return Err(anyhow!(t.goodbye_error));
     }
@@ -389,11 +409,22 @@ impl App {
             egui::TextureOptions::LINEAR,
         );
 
+        let driver_err = check_driver_files(t).err().map(|e| format!("{e:#}"));
         let shared = Arc::new(Mutex::new(Shared {
             lang,
+            error: driver_err.clone(),
             ..Shared::default()
         }));
         let (tx, rx) = mpsc::channel();
+        if driver_err.is_none()
+            && matches!(
+                service::state(),
+                service::State::Running | service::State::Starting
+            )
+            && !service::points_to_current_exe()
+        {
+            let _ = tx.send(Cmd::RelocateRunning);
+        }
         {
             let shared = Arc::clone(&shared);
             let ctx = ctx.clone();
