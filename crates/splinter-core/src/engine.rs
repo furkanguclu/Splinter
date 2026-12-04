@@ -7,9 +7,10 @@
 use crate::dns::{self, DnsNat, DNS_PORT};
 use crate::fake;
 use crate::http;
-use crate::packet::{self, Packet, Transport, TCP_ACK, TCP_RST, TCP_SYN};
+use crate::packet::{self, Packet, Transport, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN};
 use crate::rng::XorShift;
 use crate::strategy::{Desync, Fooling, Strategy, L7};
+use crate::tcpflow::{FlowKey, FlowTable, Rewrite};
 use crate::tls;
 use crate::udp;
 use std::collections::HashMap;
@@ -22,6 +23,12 @@ const BADSEQ_DELTA: u32 = 10_000;
 const HOPS_CAPACITY: usize = 8192;
 /// How long a learned hop count stays valid.
 const HOPS_MAX_AGE: Duration = Duration::from_secs(600);
+/// Connections with split TLS records that are tracked at once. When full,
+/// new connections are sent without record splitting.
+const FLOWS_CAPACITY: usize = 16_384;
+/// Rebuilt segments are never longer than the original segment or this,
+/// whichever is larger (fits the IPv6 minimum MTU with headers).
+const SAFE_SEGMENT: usize = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -55,6 +62,10 @@ pub struct Stats {
     pub chain_matched: u64,
     /// Decoys whose TTL came from a learned hop count.
     pub auto_ttl_used: u64,
+    /// ClientHellos whose TLS record was split (`tlsrec`).
+    pub tlsrec_handled: u64,
+    /// Later packets of such connections whose numbers were translated.
+    pub tlsrec_translated: u64,
 }
 
 pub struct Engine {
@@ -66,6 +77,8 @@ pub struct Engine {
     stats: Stats,
     /// Routers between us and a server, learned from its SYN-ACK TTL.
     hops: HashMap<IpAddr, (u8, Instant)>,
+    /// Connections whose byte stream was changed by `tlsrec`.
+    flows: FlowTable,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,7 +165,13 @@ impl Engine {
             fake_http,
             stats: Stats::default(),
             hops: HashMap::new(),
+            flows: FlowTable::new(FLOWS_CAPACITY),
         }
+    }
+
+    /// Number of connections currently tracked for `tlsrec`.
+    pub fn tracked_flows(&self) -> usize {
+        self.flows.len()
     }
 
     /// Learned router count to `ip`, if fresh.
@@ -219,9 +238,32 @@ impl Engine {
         None
     }
 
-    /// Learns hop counts from SYN-ACKs (for `auto_ttl`). Never changes the packet.
+    /// Learns hop counts from SYN-ACKs (for `auto_ttl`) and translates the
+    /// acknowledgments of connections whose stream `tlsrec` changed.
     fn tcp_inbound(&mut self, buf: &[u8], p: &Packet, now: Instant) -> Verdict {
         let flags = p.tcp_flags(buf);
+        if !self.flows.is_empty() {
+            let key: FlowKey = (
+                p.dst_addr(buf),
+                p.dst_port(buf),
+                p.src_addr(buf),
+                p.src_port(buf),
+            );
+            let closing = flags & (TCP_FIN | TCP_RST) != 0;
+            if let Some(rw) = self.flows.get(&key, closing, now) {
+                let mut out = buf[..p.end].to_vec();
+                if flags & TCP_ACK != 0 {
+                    p.set_tcp_ack(&mut out, rw.ack_in(p.tcp_ack(buf)));
+                }
+                p.map_tcp_sack(&mut out, |e| rw.ack_in(e));
+                if out[..] == buf[..p.end] {
+                    return Verdict::Pass;
+                }
+                p.fill_checksums(&mut out);
+                self.stats.tlsrec_translated += 1;
+                return Verdict::Inject(vec![out]);
+            }
+        }
         if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN | TCP_ACK {
             if self.hops.len() >= HOPS_CAPACITY {
                 self.hops
@@ -240,6 +282,11 @@ impl Engine {
         if !self.strategy.tcp_enabled() {
             return Verdict::Pass;
         }
+        if !self.flows.is_empty() {
+            if let Some(v) = self.tracked_outbound(buf, p, now) {
+                return v;
+            }
+        }
         let Some(kind) = self.classify(buf, p) else {
             return Verdict::Pass;
         };
@@ -257,6 +304,29 @@ impl Engine {
             .desync_for(l7, p.dst_port(buf), host.map(|(_, h)| h));
         let rule = rule.to_string();
         if !d.active() {
+            return Verdict::Pass;
+        }
+        let seq = p.tcp_seq(buf);
+        // TLS record split: positions resolved on the original payload (host
+        // offsets are only valid there), applied before any TCP splitting.
+        let mut rewrite = None;
+        // (Not on SYN packets with data, TCP Fast Open: their numbering differs.)
+        if kind == Kind::Tls && d.tlsrec() && p.tcp_flags(buf) & TCP_SYN == 0 {
+            let cuts = d.tlsrec_points(payload.len(), host);
+            if let Some(rs) = tls::split_record(payload, &cuts) {
+                if self.flows.has_room(now) {
+                    rewrite = Some((Rewrite::new(seq, &rs), rs.bytes));
+                } else {
+                    log::debug!("tlsrec: connection table full, record not split");
+                }
+            }
+        }
+        let others = Desync {
+            tlsrec_pos: Vec::new(),
+            ..d.clone()
+        };
+        if rewrite.is_none() && !others.active() {
+            // tlsrec was the only trick and does not apply here.
             return Verdict::Pass;
         }
         match kind {
@@ -282,23 +352,38 @@ impl Engine {
         if kind == Kind::Http {
             tweak_http(&mut data, &d);
         }
-        let cuts = d.cut_points(data.len(), host);
+        // TCP cut points, found on the original payload and moved to where
+        // those bytes land after record headers were inserted.
+        let mut cuts = d.cut_points(data.len(), host);
+        let mut track = None;
+        if let Some((rw, bytes)) = rewrite {
+            for c in &mut cuts {
+                *c = rw.map_out(*c);
+            }
+            // Keep every segment small enough for the path: the original
+            // segment fit, the rebuilt one is a few bytes longer.
+            cuts = limit_segments(&cuts, bytes.len(), payload.len().max(SAFE_SEGMENT));
+            data = bytes;
+            track = Some(rw);
+        }
         let ttl = self.decoy_ttl(&d, dst, now);
         // A decoy must never reach the server: only send one when it is fooled.
         let decoys = ttl.is_some() || !d.fooling.is_empty();
         let repeats = usize::from(d.fake_repeats.max(1));
-        let seq = p.tcp_seq(buf);
         let fake_payload = match kind {
-            Kind::Tls => &self.fake_tls,
-            Kind::Http => &self.fake_http,
+            Kind::Tls => self.fake_tls.clone(),
+            Kind::Http => self.fake_http.clone(),
         };
 
-        let mut out = Vec::with_capacity(2 + cuts.len() * (1 + repeats));
+        // (packet, is_decoy) in sending order.
+        let mut out: Vec<(Vec<u8>, bool)> = Vec::with_capacity(2 + cuts.len() * (1 + repeats));
         if decoys {
             for _ in 0..repeats {
-                let mut f = p.with_payload(buf, fake_payload);
+                let Some(mut f) = p.with_payload(buf, &fake_payload) else {
+                    return Verdict::Pass;
+                };
                 fool(p, &mut f, seq, ttl, &d);
-                out.push(f);
+                out.push((f, true));
             }
         }
 
@@ -307,7 +392,7 @@ impl Engine {
         bounds.push(0);
         bounds.extend_from_slice(&cuts);
         bounds.push(data.len());
-        let mut segments: Vec<Vec<Vec<u8>>> = Vec::with_capacity(bounds.len() - 1);
+        let mut segments: Vec<Vec<(Vec<u8>, bool)>> = Vec::with_capacity(bounds.len() - 1);
         for w in bounds.windows(2) {
             let (a, b) = (w[0], w[1]);
             let mut group = Vec::with_capacity(1 + repeats);
@@ -317,52 +402,177 @@ impl Engine {
                     .map(|i| fake_payload[i % fake_payload.len().max(1)])
                     .collect();
                 for _ in 0..repeats {
-                    let mut f = p.with_payload(buf, &filler);
+                    let Some(mut f) = p.with_payload(buf, &filler) else {
+                        return Verdict::Pass;
+                    };
                     fool(p, &mut f, seq.wrapping_add(a as u32), ttl, &d);
-                    group.push(f);
+                    group.push((f, true));
                 }
             }
-            let mut real = p.with_payload(buf, &data[a..b]);
+            let Some(mut real) = p.with_payload(buf, &data[a..b]) else {
+                return Verdict::Pass;
+            };
             p.set_tcp_seq(&mut real, seq.wrapping_add(a as u32));
             packet::finalize(&mut real);
-            group.push(real);
+            group.push((real, false));
             segments.push(group);
         }
         if d.reverse {
             segments.reverse();
         }
         out.extend(segments.into_iter().flatten());
-        Verdict::Inject(out)
+        if let Some(rw) = track {
+            // Only now: from here on the server sees the changed stream.
+            self.flows.insert(flow_key(buf, p), rw, now);
+            self.stats.tlsrec_handled += 1;
+        }
+        Verdict::Inject(self.number_packets(p, buf, out))
+    }
+
+    /// Later packets of a connection whose stream `tlsrec` changed: moves
+    /// sequence numbers and rebuilds retransmissions of the changed bytes.
+    /// `None` if the connection is not tracked.
+    fn tracked_outbound(&mut self, buf: &[u8], p: &Packet, now: Instant) -> Option<Verdict> {
+        let key = flow_key(buf, p);
+        let flags = p.tcp_flags(buf);
+        if flags & TCP_SYN != 0 {
+            // The port is being reused for a new connection.
+            self.flows.remove(&key);
+            return None;
+        }
+        let rw = self
+            .flows
+            .get(&key, flags & (TCP_FIN | TCP_RST) != 0, now)?
+            .clone();
+        let seq = p.tcp_seq(buf);
+        let payload = p.payload(buf);
+        self.stats.tlsrec_translated += 1;
+        let Some(o) = rw.offset_of(seq) else {
+            return Some(Verdict::Pass);
+        };
+        if payload.is_empty() || !rw.touches(o, payload.len()) {
+            let mut out = buf[..p.end].to_vec();
+            p.set_tcp_seq(&mut out, rw.seq_out(seq));
+            p.fill_checksums(&mut out);
+            return Some(Verdict::Inject(vec![out]));
+        }
+        // A retransmission of changed bytes: send them changed again.
+        let data = rw.rebuild(o, payload);
+        let start = rw.map_out(o);
+        let limit = payload.len().max(SAFE_SEGMENT);
+        let mut out = Vec::new();
+        let mut a = 0;
+        while a < data.len() {
+            let b = (a + limit).min(data.len());
+            let mut seg = p.with_payload(buf, &data[a..b])?;
+            p.set_tcp_seq(&mut seg, rw.isn.wrapping_add((start + a) as u32));
+            if b < data.len() {
+                // FIN and PSH belong to the last part only.
+                p.set_tcp_flags(&mut seg, flags & !(TCP_FIN | TCP_PSH));
+            }
+            packet::finalize(&mut seg);
+            out.push((seg, false));
+            a = b;
+        }
+        Some(Verdict::Inject(self.number_packets(p, buf, out)))
+    }
+
+    /// Gives every injected IPv4 packet its own Identification value: real
+    /// parts count up from the original packet's ID in sending order,
+    /// decoys get random IDs. Identical IDs on different packets look odd
+    /// to middleboxes and could be merged by fragment reassembly.
+    fn number_packets(
+        &mut self,
+        p: &Packet,
+        buf: &[u8],
+        out: Vec<(Vec<u8>, bool)>,
+    ) -> Vec<Vec<u8>> {
+        let Some(base) = p.ipv4_id(buf) else {
+            return out.into_iter().map(|(pkt, _)| pkt).collect();
+        };
+        let mut next = base;
+        out.into_iter()
+            .map(|(mut pkt, decoy)| {
+                let id = if decoy {
+                    self.rng.next_u64() as u16
+                } else {
+                    let id = next;
+                    next = next.wrapping_add(1);
+                    id
+                };
+                p.set_ipv4_id(&mut pkt, id);
+                pkt
+            })
+            .collect()
     }
 
     fn udp_outbound(&mut self, buf: &[u8], p: &Packet, now: Instant) -> Verdict {
         if !self.strategy.udp_fake_enabled() {
             return Verdict::Pass;
         }
-        let base = self.strategy.desync();
-        let Some(ttl) = self.decoy_ttl(&base, p.dst_addr(buf), now) else {
-            return Verdict::Pass;
-        };
         let payload = p.payload(buf);
-        let mut decoy = vec![0u8; payload.len()];
-        self.rng.fill(&mut decoy);
-        if p.dst_port(buf) == 443 && udp::is_quic_initial(payload) {
-            self.stats.quic_handled += 1;
-            // Looks like a QUIC v1 Initial, but carries garbage.
-            decoy[0] = 0xc0 | (decoy[0] & 0x0f);
-            decoy[1..5].copy_from_slice(&[0, 0, 0, 1]);
+        let port = p.dst_port(buf);
+        let quic = if port == 443 {
+            udp::quic_initial_version(payload)
+        } else {
+            None
+        };
+        let l7 = if quic.is_some() {
+            L7::Quic
         } else if udp::is_discord_ip_discovery(payload) {
-            self.stats.discord_voice_handled += 1;
-            decoy[..4].copy_from_slice(&payload[..4]);
+            L7::Udp
         } else {
             return Verdict::Pass;
+        };
+        let (d, rule) = self.strategy.desync_for(l7, port, None);
+        let matched_rule = !rule.is_empty();
+        if !d.udp_decoys() {
+            return Verdict::Pass;
         }
-        let mut fake = p.with_payload(buf, &decoy);
-        p.set_ttl(&mut fake, ttl);
-        packet::finalize(&mut fake);
+        let ttl = self.decoy_ttl(&d, p.dst_addr(buf), now);
+        let badsum = d.fooling.contains(&Fooling::BadSum);
+        if ttl.is_none() && !badsum {
+            // Nothing would stop the decoy from reaching the server.
+            return Verdict::Pass;
+        }
+        match l7 {
+            L7::Quic => self.stats.quic_handled += 1,
+            _ => self.stats.discord_voice_handled += 1,
+        }
+        if matched_rule {
+            self.stats.chain_matched += 1;
+        }
+
+        let mut out = Vec::with_capacity(usize::from(d.fake_repeats.max(1)) + 1);
+        for _ in 0..d.fake_repeats.max(1) {
+            let mut decoy = vec![0u8; payload.len()];
+            self.rng.fill(&mut decoy);
+            match quic {
+                // Looks like a QUIC Initial of the same version, but carries garbage.
+                Some(v) => {
+                    let header = udp::quic_initial_header(v, decoy[0]);
+                    decoy[..5].copy_from_slice(&header);
+                }
+                None => decoy[..4].copy_from_slice(&payload[..4]),
+            }
+            let Some(mut fake) = p.with_payload(buf, &decoy) else {
+                return Verdict::Pass;
+            };
+            if let Some(t) = ttl {
+                p.set_ttl(&mut fake, t);
+            }
+            packet::finalize(&mut fake);
+            if badsum {
+                if let Some(q) = Packet::parse(&fake) {
+                    q.corrupt_l4_checksum(&mut fake);
+                }
+            }
+            out.push((fake, true));
+        }
         let mut real = buf[..p.end].to_vec();
         packet::finalize(&mut real);
-        Verdict::Inject(vec![fake, real])
+        out.push((real, false));
+        Verdict::Inject(self.number_packets(p, buf, out))
     }
 
     fn redirect_target(&self, local: IpAddr) -> Option<SocketAddr> {
@@ -430,6 +640,34 @@ impl Engine {
     }
 }
 
+/// Outbound connection key: (local addr, local port, remote addr, remote port).
+fn flow_key(buf: &[u8], p: &Packet) -> FlowKey {
+    (
+        p.src_addr(buf),
+        p.src_port(buf),
+        p.dst_addr(buf),
+        p.dst_port(buf),
+    )
+}
+
+/// Adds cut points so no part of a `len`-byte payload is longer than `limit`.
+fn limit_segments(cuts: &[usize], len: usize, limit: usize) -> Vec<usize> {
+    let limit = limit.max(1);
+    let mut out = Vec::with_capacity(cuts.len() + 1);
+    let mut a = 0;
+    for &b in cuts.iter().chain(std::iter::once(&len)) {
+        while b - a > limit {
+            a += limit;
+            out.push(a);
+        }
+        if b < len {
+            out.push(b);
+        }
+        a = b;
+    }
+    out
+}
+
 /// Builds the inbound reply to a captured outbound DNS query packet:
 /// addresses and ports swapped, `answer` as payload, valid checksums.
 pub fn dns_reply_packet(query: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
@@ -437,7 +675,7 @@ pub fn dns_reply_packet(query: &[u8], answer: &[u8]) -> Option<Vec<u8>> {
     if p.transport != Transport::Udp {
         return None;
     }
-    let mut out = p.with_payload(query, answer);
+    let mut out = p.with_payload(query, answer)?;
     let (src, dst) = (p.src_addr(query), p.dst_addr(query));
     let (sport, dport) = (p.src_port(query), p.dst_port(query));
     p.set_src_addr(&mut out, dst);
@@ -457,6 +695,7 @@ pub fn udp_payload(pkt: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strategy::{ChainRule, Marker, SplitPos};
     use crate::testutil::*;
     use std::net::Ipv6Addr;
 
@@ -731,6 +970,104 @@ mod tests {
     }
 
     #[test]
+    fn quic_v2_decoy_keeps_version() {
+        let mut e = turkey();
+        let mut initial = vec![0u8; 1250];
+        initial[0] = 0xd3; // v2 Initial type bits
+        initial[1..5].copy_from_slice(&udp::QUIC_V2.to_be_bytes());
+        let pkt = ipv4_udp([192, 168, 1, 10], [142, 250, 1, 1], 55000, 443, &initial);
+        let out = injected(e.process(&pkt, Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 2);
+        let f = Packet::parse(&out[0]).unwrap();
+        assert_eq!(
+            udp::quic_initial_version(f.payload(&out[0])),
+            Some(udp::QUIC_V2)
+        );
+        assert_eq!(e.stats().quic_handled, 1);
+    }
+
+    #[test]
+    fn udp_chain_rule_and_repeats() {
+        let s = Strategy {
+            fake_ttl: None,
+            udp_fake: true,
+            chain: vec![ChainRule {
+                name: "quic".into(),
+                protocols: vec![L7::Quic],
+                desync: Desync {
+                    fake_ttl: Some(3),
+                    fooling: vec![Fooling::BadSum],
+                    fake_repeats: 3,
+                    ..Desync::default()
+                },
+                ..ChainRule::default()
+            }],
+            ..Strategy::preset("turkey").unwrap()
+        };
+        let mut e = engine(s);
+        let mut initial = vec![0u8; 1250];
+        initial[0] = 0xc0;
+        initial[4] = 1;
+        let pkt = ipv4_udp([192, 168, 1, 10], [142, 250, 1, 1], 55000, 443, &initial);
+        let out = injected(e.process(&pkt, Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 4, "3 decoys + real");
+        for f in &out[..3] {
+            assert_eq!(Packet::parse(f).unwrap().ttl(f), 3);
+            assert!(!checksums_valid(f), "badsum decoy");
+        }
+        assert!(checksums_valid(&out[3]));
+        assert_eq!(e.stats().chain_matched, 1);
+        // Discord voice is not QUIC: the rule does not apply, and the base
+        // profile has no decoy TTL, so it passes untouched.
+        let mut disc = vec![0u8; 74];
+        disc[..4].copy_from_slice(&[0, 1, 0, 70]);
+        let d = ipv4_udp([192, 168, 1, 10], [66, 22, 1, 1], 55000, 50004, &disc);
+        assert_eq!(
+            e.process(&d, Direction::Outbound, Instant::now()),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn injected_ipv4_packets_get_distinct_ids() {
+        let mut e = engine(Strategy {
+            fake_repeats: 2,
+            ..Strategy::preset("turkey").unwrap()
+        });
+        let mut pkt = tls_pkt(&hello());
+        pkt[4..6].copy_from_slice(&0x1000u16.to_be_bytes());
+        assert!(packet::finalize(&mut pkt));
+        let out = injected(e.process(&pkt, Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 4);
+        let ids: Vec<u16> = out
+            .iter()
+            .map(|o| Packet::parse(o).unwrap().ipv4_id(o).unwrap())
+            .collect();
+        let mut uniq = ids.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 4, "{ids:?}");
+        // Real parts count up from the original ID in sending order.
+        assert_eq!(&ids[2..], &[0x1000, 0x1001]);
+        assert!(out.iter().all(|o| checksums_valid(o)));
+    }
+
+    #[test]
+    fn near_max_size_segment_is_split_safely() {
+        // A large offloaded segment close to the 64 KiB IP limit.
+        let mut payload = hello();
+        payload.resize(65_000, 0);
+        let pkt = tls_pkt(&payload);
+        let out = injected(turkey().process(&pkt, Direction::Outbound, Instant::now()));
+        let total: usize = out[1..]
+            .iter()
+            .map(|o| Packet::parse(o).unwrap().payload(o).len())
+            .sum();
+        assert_eq!(total, payload.len());
+        assert!(out.iter().all(|o| checksums_valid(o)));
+    }
+
+    #[test]
     fn discord_ip_discovery_gets_decoy() {
         let mut e = turkey();
         let mut disc = vec![0u8; 74];
@@ -949,5 +1286,259 @@ mod tests {
             e.process(&pkt, Direction::Outbound, Instant::now()),
             Verdict::Pass
         );
+    }
+
+    // ---- tlsrec ----
+
+    const CLIENT: [u8; 4] = [192, 168, 1, 10];
+    const SERVER: [u8; 4] = [93, 184, 216, 34];
+
+    /// (seq, payload) of the injected packets that are not decoys
+    /// (decoys have TTL 5 in these tests).
+    fn real_parts(out: &[Vec<u8>]) -> Vec<(u32, Vec<u8>)> {
+        out.iter()
+            .filter_map(|o| {
+                let q = Packet::parse(o).unwrap();
+                (q.ttl(o) != 5).then(|| (q.tcp_seq(o), q.payload(o).to_vec()))
+            })
+            .collect()
+    }
+
+    /// Joins parts by sequence number; panics on gaps or overlaps.
+    fn reassemble(mut parts: Vec<(u32, Vec<u8>)>, isn: u32) -> Vec<u8> {
+        parts.sort_by_key(|(s, _)| s.wrapping_sub(isn));
+        let mut out = Vec::new();
+        for (s, d) in parts {
+            assert_eq!(s.wrapping_sub(isn) as usize, out.len(), "contiguous");
+            out.extend(d);
+        }
+        out
+    }
+
+    /// Splits a byte stream into TLS records: (content type, body).
+    fn records(mut s: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut v = Vec::new();
+        while !s.is_empty() {
+            assert!(s.len() >= 5, "header");
+            let len = usize::from(u16::from_be_bytes([s[3], s[4]]));
+            assert!(s.len() >= 5 + len, "whole record");
+            v.push((s[0], s[5..5 + len].to_vec()));
+            s = &s[5 + len..];
+        }
+        v
+    }
+
+    fn server_ack(ack: u32, options: &[u8]) -> Vec<u8> {
+        ipv4_tcp_full(SERVER, CLIENT, 443, 50000, 9000, ack, TCP_ACK, options, b"")
+    }
+
+    #[test]
+    fn tlsrec_alone_splits_the_record_at_midsld() {
+        let mut e = engine(Strategy::preset("tlsrec").unwrap());
+        let payload = hello();
+        let (off, _) = tls::find_sni(&payload).unwrap();
+        let out = injected(e.process(&tls_pkt(&payload), Direction::Outbound, Instant::now()));
+        assert_eq!(out.len(), 1, "no decoys, no TCP split");
+        assert!(checksums_valid(&out[0]));
+        let wire = reassemble(real_parts(&out), 1000);
+        assert_eq!(wire.len(), payload.len() + 5);
+        let recs = records(&wire);
+        assert_eq!(recs.len(), 2);
+        assert!(recs.iter().all(|(t, _)| *t == 0x16));
+        // The second record starts in the middle of "blocked".
+        assert_eq!(recs[0].1.len(), off + 3 - 5);
+        let joined: Vec<u8> = recs.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(joined, payload[5..]);
+        assert_eq!(e.stats().tlsrec_handled, 1);
+        assert_eq!(e.tracked_flows(), 1);
+    }
+
+    #[test]
+    fn tlsrec_translates_the_rest_of_the_connection() {
+        let mut e = engine(Strategy::preset("tlsrec").unwrap());
+        let now = Instant::now();
+        let payload = hello();
+        let n = payload.len() as u32;
+        let wire = injected(e.process(&tls_pkt(&payload), Direction::Outbound, now));
+        let wire_len = Packet::parse(&wire[0]).unwrap().payload(&wire[0]).len() as u32;
+        assert_eq!(wire_len, n + 5);
+
+        // Server acknowledges everything it got: the client must see its own count.
+        let ack = server_ack(1000 + wire_len, &[]);
+        let back = injected(e.process(&ack, Direction::Inbound, now));
+        let q = Packet::parse(&back[0]).unwrap();
+        assert_eq!(q.tcp_ack(&back[0]), 1000 + n);
+        assert!(checksums_valid(&back[0]));
+
+        // SACK edges are translated too (NOP, NOP, SACK with one block).
+        let mut opt = vec![1, 1, 5, 10];
+        opt.extend((1000 + wire_len).to_be_bytes());
+        opt.extend((1000 + wire_len + 100).to_be_bytes());
+        let sack = server_ack(1000, &opt);
+        let back = injected(e.process(&sack, Direction::Inbound, now));
+        let q = Packet::parse(&back[0]).unwrap();
+        let o = &back[0][q.l4 + 24..q.l4 + 32];
+        assert_eq!(o[..4], (1000 + n).to_be_bytes());
+        assert_eq!(o[4..], (1000 + n + 100).to_be_bytes());
+        assert!(checksums_valid(&back[0]));
+        // An ACK before the inserted header is left alone.
+        assert_eq!(
+            e.process(&server_ack(1000, &[]), Direction::Inbound, now),
+            Verdict::Pass
+        );
+
+        // Next client data (HTTP/2 preface, whatever) moves forward by 5.
+        let next = ipv4_tcp(
+            CLIENT,
+            SERVER,
+            50000,
+            443,
+            1000 + n,
+            b"\x17\x03\x03\x00\x01x",
+        );
+        let out = injected(e.process(&next, Direction::Outbound, now));
+        let q = Packet::parse(&out[0]).unwrap();
+        assert_eq!(q.tcp_seq(&out[0]), 1000 + n + 5);
+        assert_eq!(q.payload(&out[0]), b"\x17\x03\x03\x00\x01x");
+        assert!(checksums_valid(&out[0]));
+
+        // Other connections are not touched.
+        let other = ipv4_tcp_full(SERVER, CLIENT, 443, 50001, 1, 77, TCP_ACK, &[], b"");
+        assert_eq!(e.process(&other, Direction::Inbound, now), Verdict::Pass);
+        assert!(e.stats().tlsrec_translated >= 3);
+    }
+
+    #[test]
+    fn tlsrec_retransmission_is_rebuilt_the_same_way() {
+        let mut e = engine(Strategy::preset("tlsrec").unwrap());
+        let now = Instant::now();
+        let payload = hello();
+        let first = injected(e.process(&tls_pkt(&payload), Direction::Outbound, now));
+        let again = injected(e.process(&tls_pkt(&payload), Direction::Outbound, now));
+        assert_eq!(
+            reassemble(real_parts(&first), 1000),
+            reassemble(real_parts(&again), 1000)
+        );
+        // A partial retransmission from byte 20 on lands at the same place.
+        let wire = reassemble(real_parts(&first), 1000);
+        let part = ipv4_tcp(CLIENT, SERVER, 50000, 443, 1020, &payload[20..]);
+        let out = injected(e.process(&part, Direction::Outbound, now));
+        let parts = real_parts(&out);
+        assert_eq!(parts[0].0, 1020);
+        assert_eq!(reassemble(parts, 1020), wire[20..]);
+        assert_eq!(e.tracked_flows(), 1, "still one connection");
+    }
+
+    #[test]
+    fn tlsrec_combines_with_split_reverse_and_decoys() {
+        let s = Strategy {
+            split_pos: vec![SplitPos::abs(2), SplitPos::at(Marker::Host)],
+            tlsrec_pos: vec![SplitPos::abs(1), SplitPos::at(Marker::MidSld)],
+            ..Strategy::preset("turkey").unwrap()
+        };
+        let mut e = engine(s);
+        let payload = hello();
+        let (off, _) = tls::find_sni(&payload).unwrap();
+        let out = injected(e.process(&tls_pkt(&payload), Direction::Outbound, Instant::now()));
+        assert!(out.iter().all(|o| checksums_valid(o)));
+        // A decoy with the fake host is sent first.
+        let f = Packet::parse(&out[0]).unwrap();
+        assert_eq!(f.ttl(&out[0]), 5);
+        assert_eq!(f.tcp_seq(&out[0]), 1000);
+        let parts = real_parts(&out);
+        assert_eq!(parts.len(), 3, "cut at byte 2 and at the host name");
+        // Reversed: highest sequence number first.
+        assert!(parts[0].0 > parts[1].0 && parts[1].0 > parts[2].0);
+        // TCP cuts were found on the original bytes: byte 2 stays at 2, the
+        // host name start moved by the one record header inserted before it.
+        assert_eq!(parts[2], (1000, payload[..2].to_vec()));
+        assert_eq!(parts[0].0, 1000 + off as u32 + 5);
+        assert_eq!(&parts[0].1[..3], b"blo");
+        assert_eq!(
+            parts[0].1[3], 0x16,
+            "record header in the middle of the SLD"
+        );
+        let wire = reassemble(parts, 1000);
+        let recs = records(&wire);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[0].1.len(), 1, "record body cut after its first byte");
+        let joined: Vec<u8> = recs.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(joined, payload[5..]);
+    }
+
+    #[test]
+    fn tlsrec_keeps_segments_small_and_handles_records_over_several_packets() {
+        let s = Strategy {
+            tlsrec_pos: vec![SplitPos::abs(100), SplitPos::abs(1400)],
+            ..Strategy::preset("tlsrec").unwrap()
+        };
+        let mut e = engine(s);
+        let now = Instant::now();
+        // A 1800-byte ClientHello record sent as 1460 + 345 bytes.
+        let body_len = 1800usize;
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend((body_len as u16).to_be_bytes());
+        rec.push(0x01);
+        rec.extend((1..body_len).map(|i| (i % 251) as u8));
+        let (a, b) = rec.split_at(1460);
+        let out = injected(e.process(&tls_pkt(a), Direction::Outbound, now));
+        let parts = real_parts(&out);
+        assert!(parts.iter().all(|(_, d)| d.len() <= 1460), "MSS respected");
+        let first = reassemble(parts, 1000);
+        assert_eq!(
+            first.len(),
+            1460 + 10,
+            "two headers inside the first packet"
+        );
+        let tail = ipv4_tcp(CLIENT, SERVER, 50000, 443, 1000 + 1460, b);
+        let out = injected(e.process(&tail, Direction::Outbound, now));
+        let parts = real_parts(&out);
+        assert_eq!(parts[0].0, 1000 + 1470);
+        let mut wire = first;
+        wire.extend(reassemble(parts, 1000 + 1470));
+        let recs = records(&wire);
+        assert_eq!(
+            recs.iter().map(|(_, b)| b.len()).collect::<Vec<_>>(),
+            vec![100, 1300, 400]
+        );
+        let joined: Vec<u8> = recs.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert_eq!(joined, rec[5..]);
+    }
+
+    #[test]
+    fn tlsrec_flow_ends_with_the_connection() {
+        let mut e = engine(Strategy::preset("tlsrec").unwrap());
+        let now = Instant::now();
+        injected(e.process(&tls_pkt(&hello()), Direction::Outbound, now));
+        assert_eq!(e.tracked_flows(), 1);
+        // The same port opens a new connection: forget the old one.
+        let syn = ipv4_tcp_full(CLIENT, SERVER, 50000, 443, 5, 0, TCP_SYN, &[], b"");
+        assert_eq!(e.process(&syn, Direction::Outbound, now), Verdict::Pass);
+        assert_eq!(e.tracked_flows(), 0);
+        assert_eq!(
+            e.process(&server_ack(2000, &[]), Direction::Inbound, now),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn tlsrec_ignores_http_and_non_hellos() {
+        let mut e = engine(Strategy::preset("tlsrec").unwrap());
+        let now = Instant::now();
+        let req = b"GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
+        let pkt = ipv4_tcp(CLIENT, SERVER, 50002, 80, 7, req);
+        assert_eq!(e.process(&pkt, Direction::Outbound, now), Verdict::Pass);
+        // A record too short to cut inside.
+        let tiny = tls_pkt(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x01]);
+        assert_eq!(e.process(&tiny, Direction::Outbound, now), Verdict::Pass);
+        assert_eq!(e.tracked_flows(), 0);
+    }
+
+    #[test]
+    fn segment_limit() {
+        assert_eq!(limit_segments(&[], 100, 40), vec![40, 80]);
+        assert_eq!(limit_segments(&[10, 60], 100, 40), vec![10, 50, 60]);
+        assert_eq!(limit_segments(&[2], 50, 1200), vec![2]);
+        assert!(limit_segments(&[], 40, 40).is_empty());
     }
 }

@@ -15,6 +15,7 @@ pub mod packet;
 pub mod probe;
 pub mod rng;
 pub mod strategy;
+pub mod tcpflow;
 pub mod tls;
 pub mod udp;
 

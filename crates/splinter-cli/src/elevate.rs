@@ -87,15 +87,65 @@ impl ShowSignal {
     }
 }
 
+/// Event the running app waits on; a second start sets it to say "show your window".
+const SHOW_EVENT: &str = "Local\\SplinterAppShow";
+/// Security for [`SHOW_EVENT`]. DACL: full access for SYSTEM and
+/// Administrators, only "set and wait" (EVENT_MODIFY_STATE | SYNCHRONIZE)
+/// for any signed-in user. SACL: Medium integrity label with no-write-up,
+/// otherwise a normal, non-elevated process could not signal an event made
+/// by the elevated app and would have to show a UAC prompt first.
+const SHOW_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x100002;;;AU)S:(ML;;NW;;;ME)";
+const SDDL_REVISION_1: u32 = 1;
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+
+/// If the app is already running in this session, asks it to show its
+/// window and returns true. Works without Administrator rights, so a
+/// second start does not need a UAC prompt.
+pub fn signal_running_instance() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent};
+    let name = wide(OsStr::new(SHOW_EVENT));
+    // SAFETY: NUL-terminated name; the handle is closed before returning.
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        let ok = SetEvent(h) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
 /// Claims the single-instance slot. Returns `None` if the app is already
 /// running in this session; that copy has then been asked to show itself.
 pub fn claim_instance() -> Option<ShowSignal> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
-    let name = wide(OsStr::new("Local\\SplinterAppShow"));
-    // SAFETY: NUL-terminated name; the handle is kept (first copy) or closed.
+    let name = wide(OsStr::new(SHOW_EVENT));
+    let sddl = wide(OsStr::new(SHOW_EVENT_SDDL));
+    // SAFETY: NUL-terminated strings; the descriptor outlives CreateEventW
+    // (it is never freed: one small allocation for the life of the process);
+    // the event handle is kept (first copy) or closed.
     unsafe {
-        let h = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let have_sd = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) != 0;
+        if !have_sd {
+            log::debug!("could not build the show-event security descriptor; using the default");
+        }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let psa: *const SECURITY_ATTRIBUTES = if have_sd { &sa } else { std::ptr::null() };
+        let h = CreateEventW(psa, 0, 0, name.as_ptr());
         if h.is_null() {
             return Some(ShowSignal(0));
         }

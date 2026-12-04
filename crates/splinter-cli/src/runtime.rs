@@ -13,13 +13,20 @@ use std::time::Instant;
 
 const PACKET_BUF: usize = 0xFFFF + 0x100;
 const ERROR_NO_DATA: i32 = 232;
-/// Parallel DNS-over-HTTPS lookups.
-const DOH_WORKERS: usize = 4;
+/// Parallel DNS-over-HTTPS lookups. Each may wait on a slow resolver, so
+/// there are enough that a few stuck lookups never block all DNS.
+const DOH_WORKERS: usize = 16;
+/// Queries waiting for a worker. When full, new queries are dropped: the
+/// system resolver retries them, which beats a queue that only grows.
+const DOH_QUEUE: usize = 256;
+/// A query older than this is not worth answering any more: the system's
+/// resolver has already retried or given up.
+const DOH_STALE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Consecutive receive errors after which the engine gives up (the driver
 /// was probably unloaded or the handle broke); the service then restarts it.
 const MAX_RECV_ERRORS: u32 = 200;
 
-type DnsJob = (Vec<u8>, Address);
+type DnsJob = (Vec<u8>, Address, Instant);
 
 /// Can stop a [`Runner`] from another thread (e.g. a Ctrl+C handler).
 #[derive(Clone)]
@@ -141,9 +148,9 @@ impl Drop for Runner {
     }
 }
 
-fn start_doh_workers(strategy: &Strategy, divert: &Arc<WinDivert>) -> mpsc::Sender<DnsJob> {
-    let client = Arc::new(DohClient::new(strategy.doh.clone(), &strategy.dns));
-    let (tx, rx) = mpsc::channel::<DnsJob>();
+fn start_doh_workers(strategy: &Strategy, divert: &Arc<WinDivert>) -> mpsc::SyncSender<DnsJob> {
+    let client = Arc::new(DohClient::new(strategy));
+    let (tx, rx) = mpsc::sync_channel::<DnsJob>(DOH_QUEUE);
     let rx = Arc::new(Mutex::new(rx));
     for i in 0..DOH_WORKERS {
         let rx = Arc::clone(&rx);
@@ -153,7 +160,11 @@ fn start_doh_workers(strategy: &Strategy, divert: &Arc<WinDivert>) -> mpsc::Send
             .name(format!("splinter-doh-{i}"))
             .spawn(move || loop {
                 let job = rx.lock().unwrap().recv();
-                let Ok((pkt, addr)) = job else { break };
+                let Ok((pkt, addr, queued)) = job else { break };
+                if queued.elapsed() > DOH_STALE {
+                    log::debug!("dropping a stale DNS query");
+                    continue;
+                }
                 let Some(query) = udp_payload(&pkt) else {
                     continue;
                 };
@@ -179,7 +190,7 @@ fn packet_loop(
     running: &AtomicBool,
     mut engine: Engine,
     stats: &Mutex<Stats>,
-    doh_tx: Option<mpsc::Sender<DnsJob>>,
+    doh_tx: Option<mpsc::SyncSender<DnsJob>>,
 ) {
     let mut buf = vec![0u8; PACKET_BUF];
     let mut n: u64 = 0;
@@ -217,7 +228,15 @@ fn packet_loop(
             Verdict::Drop => Ok(()),
             Verdict::Resolve => match &doh_tx {
                 Some(tx) => {
-                    let _ = tx.send((pkt.to_vec(), addr));
+                    match tx.try_send((pkt.to_vec(), addr, Instant::now())) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            log::debug!("DNS queue full, dropping a query (it will be retried)");
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            log::warn!("DoH workers are gone; DNS query dropped");
+                        }
+                    }
                     Ok(())
                 }
                 None => divert.send(pkt, &addr),

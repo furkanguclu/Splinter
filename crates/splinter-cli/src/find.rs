@@ -46,6 +46,7 @@ pub fn candidates(base: &Strategy) -> Vec<Candidate> {
             fake_split: false,
             host_case: false,
             host_mix: false,
+            tlsrec_pos: Vec::new(),
             chain: Vec::new(),
             ..base.clone()
         };
@@ -56,6 +57,7 @@ pub fn candidates(base: &Strategy) -> Vec<Candidate> {
         }
     };
     let multi = || vec![SplitPos::abs(1), SplitPos::at(Marker::MidSld)];
+    let mid = || vec![SplitPos::at(Marker::MidSld)];
     let mut v = vec![
         mk("split 2, reversed", &|s| {
             s.split_at = 2;
@@ -129,6 +131,28 @@ pub fn candidates(base: &Strategy) -> Vec<Candidate> {
         },
     ));
     v.push(mk("decoy TTL 5 only", &|s| s.fake_ttl = Some(5)));
+    // TLS record splitting requires tracking every TCP packet on TLS ports
+    // for sequence/ACK translation, so try it last after first-packet-only methods.
+    v.push(mk("TLS record split mid-domain (tlsrec)", &|s| {
+        s.tlsrec_pos = mid();
+    }));
+    v.push(mk(
+        "TLS record split at 1 + mid-domain, split 2, reversed",
+        &|s| {
+            s.tlsrec_pos = multi();
+            s.split_at = 2;
+            s.reverse = true;
+        },
+    ));
+    v.push(mk(
+        "TLS record split mid-domain + split 2, reversed + decoy TTL 5",
+        &|s| {
+            s.tlsrec_pos = mid();
+            s.split_at = 2;
+            s.reverse = true;
+            s.fake_ttl = Some(5);
+        },
+    ));
     v
 }
 

@@ -106,6 +106,13 @@ struct RunArgs {
     #[arg(long, value_name = "LIST", value_delimiter = ',')]
     split_pos: Vec<SplitPos>,
 
+    /// Split the TLS ClientHello record into several TLS records (tlsrec),
+    /// e.g. `midsld` or `1,midsld`. Numbers count from the start of the
+    /// record body; markers as in --split-pos. Works alone or with the
+    /// other tricks.
+    #[arg(long, value_name = "LIST", value_delimiter = ',')]
+    tlsrec: Vec<SplitPos>,
+
     /// Send split parts in normal order instead of reversed.
     #[arg(long)]
     no_reverse: bool,
@@ -228,6 +235,9 @@ fn build_strategy(a: &RunArgs) -> Result<Strategy> {
     if !a.split_pos.is_empty() {
         s.split_pos = a.split_pos.clone();
     }
+    if !a.tlsrec.is_empty() {
+        s.tlsrec_pos = a.tlsrec.clone();
+    }
     if a.no_reverse {
         s.reverse = false;
     }
@@ -332,8 +342,17 @@ pub fn describe(s: &Strategy) -> String {
     } else {
         format!(" chain={} rule(s)", s.chain.len())
     };
+    let tlsrec = if d.tlsrec_pos.is_empty() {
+        "off".to_string()
+    } else {
+        d.tlsrec_pos
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     format!(
-        "split={split} reverse={} decoy={decoy} udp-decoy={} quic-block={} dns={}{}{chain}",
+        "split={split} tlsrec={tlsrec} reverse={} decoy={decoy} udp-decoy={} quic-block={} dns={}{}{chain}",
         on_off(d.reverse),
         on_off(s.udp_fake_enabled()),
         on_off(s.block_quic),
@@ -383,7 +402,7 @@ fn cmd_run(args: RunArgs) -> Result<()> {
     log::info!("Running. Press Ctrl+C to stop.");
     let st = runner.wait();
     log::info!(
-        "Stopped. TLS: {}, HTTP: {}, QUIC: {}, Discord voice: {}, DNS redirected: {}, DNS via DoH: {}, chain rule matches: {}, auto TTL decoys: {}",
+        "Stopped. TLS: {}, HTTP: {}, QUIC: {}, Discord voice: {}, DNS redirected: {}, DNS via DoH: {}, chain rule matches: {}, auto TTL decoys: {}, TLS records split: {}",
         st.tls_handled,
         st.http_handled,
         st.quic_handled,
@@ -391,7 +410,8 @@ fn cmd_run(args: RunArgs) -> Result<()> {
         st.dns_redirected,
         st.dns_doh,
         st.chain_matched,
-        st.auto_ttl_used
+        st.auto_ttl_used,
+        st.tlsrec_handled
     );
     Ok(())
 }
@@ -480,10 +500,7 @@ fn cmd_service(cmd: &Command) -> Result<()> {
         }
         Command::Uninstall => {
             service::uninstall()?;
-            if let Err(e) = autostart::set(false) {
-                log::warn!("{e:#}");
-            }
-            println!("Splinter service removed.");
+            println!("Splinter service and sign-in task removed.");
         }
         Command::Start => {
             service::start()?;
@@ -503,6 +520,19 @@ fn cmd_service(_cmd: &Command) -> Result<()> {
     bail!("the Windows service is only available on Windows")
 }
 
+/// `splinter.log` above this size is moved to `splinter.log.old` at start.
+const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Keeps the log from growing forever: if it is bigger than `max`, it
+/// replaces the previous `.old` copy and a fresh log is started.
+fn rotate_log(path: &std::path::Path, max: u64) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > max) {
+        let old = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path, &old);
+    }
+}
+
 fn init_logging(verbose: u8, to_file: bool) {
     let level = match verbose {
         0 => log::LevelFilter::Info,
@@ -514,10 +544,12 @@ fn init_logging(verbose: u8, to_file: bool) {
         .format_target(false)
         .format_timestamp_secs();
     if to_file {
+        let path = config::exe_dir().join("splinter.log");
+        rotate_log(&path, LOG_MAX_BYTES);
         if let Ok(f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(config::exe_dir().join("splinter.log"))
+            .open(&path)
         {
             b.target(env_logger::Target::Pipe(Box::new(f)));
         }
@@ -665,6 +697,27 @@ mod tests {
     }
 
     #[test]
+    fn log_rotation() {
+        let dir = std::env::temp_dir().join(format!("splinter-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("splinter.log");
+        std::fs::write(&log, vec![b'x'; 100]).unwrap();
+        rotate_log(&log, 1000);
+        assert!(log.exists(), "small log stays");
+        rotate_log(&log, 10);
+        assert!(!log.exists());
+        assert_eq!(
+            std::fs::read(dir.join("splinter.log.old")).unwrap().len(),
+            100
+        );
+        // A second rotation replaces the old copy.
+        std::fs::write(&log, b"new").unwrap();
+        rotate_log(&log, 1);
+        assert_eq!(std::fs::read(dir.join("splinter.log.old")).unwrap(), b"new");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn new_technique_flags() {
         let s = build_strategy(&args(&[
             "--preset",
@@ -693,8 +746,35 @@ mod tests {
         assert!(!s.desync().sends_decoys());
         assert!(describe(&Strategy::preset("chain").unwrap()).contains("chain=1"));
         assert!(Cli::try_parse_from(["splinter", "run", "--split-pos", "nope"]).is_err());
+        assert!(Cli::try_parse_from(["splinter", "run", "--tlsrec", "nope"]).is_err());
         assert!(Cli::try_parse_from(["splinter", "test", "-6"]).is_ok());
         assert!(Cli::try_parse_from(["splinter", "gui", "--tray"]).is_ok());
+    }
+
+    #[test]
+    fn tlsrec_flag_and_description() {
+        let s = build_strategy(&args(&["--preset", "turkey", "--tlsrec", "1,midsld"])).unwrap();
+        assert_eq!(
+            s.tlsrec_pos
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>(),
+            vec!["1", "midsld"]
+        );
+        // Combined with the preset's split and decoys.
+        assert!(s.desync().sends_decoys() && s.split_at == 2);
+        let d = describe(&s);
+        assert!(d.contains("tlsrec=1,midsld"), "{d}");
+        assert!(d.contains("split=2"), "{d}");
+        let p = describe(&Strategy::preset("tlsrec").unwrap());
+        assert!(
+            p.contains("tlsrec=midsld") && p.contains("decoy=off"),
+            "{p}"
+        );
+        assert!(p.contains("reverse=off") && p.contains("DoH"), "{p}");
+        assert!(describe(&Strategy::preset("turkey").unwrap()).contains("tlsrec=off"));
+        let s = build_strategy(&args(&["--preset", "tlsrec", "--tlsrec", "sni+1"])).unwrap();
+        assert_eq!(s.tlsrec_pos[0].to_string(), "host+1");
     }
 
     #[test]
@@ -709,6 +789,22 @@ mod tests {
                 assert_ne!(a.strategy, b.strategy, "{} == {}", a.name, b.name);
             }
         }
+        // tlsrec candidates require full-flow tracking, so they come last.
+        let split_at = c.len() - 3;
+        assert!(c[..split_at].iter().all(|x| !x.strategy.tracks_flows()));
+        assert!(c[split_at..].iter().all(|x| x.strategy.desync().tlsrec()));
+        assert!(c[split_at..]
+            .iter()
+            .any(|x| x.strategy.tlsrec_pos.len() == 1
+                && !x.strategy.desync().splits()
+                && !x.strategy.desync().sends_decoys()));
+        assert!(c[split_at..]
+            .iter()
+            .any(|x| x.strategy.desync().tlsrec() && x.strategy.desync().sends_decoys()));
+        // A base with tlsrec does not leak it into the other candidates.
+        let base = Strategy::preset("tlsrec").unwrap();
+        let c = find::candidates(&base);
+        assert!(!c[0].strategy.desync().tlsrec());
     }
 
     #[test]

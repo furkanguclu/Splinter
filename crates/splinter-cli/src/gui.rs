@@ -6,7 +6,7 @@
 //! closed, and survives the app being quit.
 
 use crate::i18n::{self, Texts};
-use crate::settings::{self, AppSettings, Lang, SvcPhase, SvcStatus, Theme};
+use crate::settings::{self, AppSettings, Lang, Source, SvcPhase, SvcStatus, Theme};
 use crate::{autostart, config, elevate, find, netwatch, service};
 use anyhow::anyhow;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
@@ -97,7 +97,8 @@ struct Shared {
     autostart: bool,
     tray_task: bool,
     goodbye: bool,
-    custom: bool,
+    /// Where the active (or next) settings come from.
+    source: Source,
     svc: SvcStatus,
     busy: Option<String>,
     connecting: bool,
@@ -107,6 +108,11 @@ struct Shared {
 }
 
 pub fn run(tray: bool) -> anyhow::Result<()> {
+    // Already running (in the tray)? Ask that copy to show its window, before
+    // any UAC prompt: the event it waits on is open to normal processes.
+    if elevate::signal_running_instance() {
+        return Ok(());
+    }
     if !elevate::is_elevated() {
         if elevate::relaunch_as_admin(if tray { "gui --tray" } else { "gui" }) {
             return Ok(());
@@ -172,17 +178,30 @@ fn tray_icons() -> (tray_icon::Icon, tray_icon::Icon) {
     )
 }
 
-fn refresh(shared: &Mutex<Shared>) {
+/// Refreshes the shared status. `local_source`: also work out which
+/// settings would be used here when the service is not running (reads the
+/// current network, so not on every tick).
+fn refresh(shared: &Mutex<Shared>, local_source: bool) {
     let state = service::state();
     let autostart = service::auto_start();
     let goodbye = service::goodbyedpi_running();
-    let custom = config::path().exists();
     let svc = settings::read_status();
+    let running = state == service::State::Running
+        && matches!(svc.phase, SvcPhase::Running | SvcPhase::Finding);
+    let source = if running {
+        Some(svc.source)
+    } else if local_source {
+        Some(settings::strategy_for(netwatch::current().as_ref()).2)
+    } else {
+        None
+    };
     let mut s = shared.lock().unwrap();
     s.state = Some(state);
     s.autostart = autostart;
     s.goodbye = goodbye;
-    s.custom = custom;
+    if let Some(src) = source {
+        s.source = src;
+    }
     s.svc = svc;
 }
 
@@ -213,9 +232,11 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
                     shared.lock().unwrap().connecting = true;
                     set_busy(&shared, &ctx, Some(t.connecting));
                     let first_time = service::state() == service::State::NotInstalled;
+                    // First connect: install the service, starting with Windows
+                    // unless that was switched off before.
                     // First connect: start with Windows by default, like most VPN apps.
                     let r = if first_time {
-                        service::install(true)
+                        service::install_first()
                     } else {
                         Ok(())
                     };
@@ -250,7 +271,7 @@ fn worker(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: egui::Contex
             s.connecting = false;
             s.error = result.err().map(|e| format!("{e:#}"));
         }
-        refresh(&shared);
+        refresh(&shared, true);
         ctx.request_repaint();
     }
 }
@@ -311,8 +332,10 @@ fn watcher(shared: Arc<Mutex<Shared>>, tx: mpsc::Sender<Cmd>, ctx: egui::Context
     const GRACE: Duration = Duration::from_secs(20);
     let mut stopped_since: Option<Instant> = None;
     let mut last_try: Option<Instant> = None;
+    let mut tick: u32 = 0;
     loop {
-        refresh(&shared);
+        refresh(&shared, tick.is_multiple_of(4));
+        tick = tick.wrapping_add(1);
         ctx.request_repaint();
         let s = shared.lock().unwrap().clone();
         let crashed = s.state == Some(service::State::Stopped)
@@ -783,9 +806,19 @@ impl eframe::App for App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let installed = !matches!(s.state, Some(service::State::NotInstalled) | None);
-            let auto = s.autostart || !installed;
+            let auto = if installed {
+                s.autostart
+            } else {
+                self.prefs.start_with_windows.unwrap_or(true)
+            };
             if setting_row(ui, "autostart", t.autostart, auto, pal) && idle {
-                let _ = self.tx.send(Cmd::SetAutostart(!auto));
+                if installed {
+                    let _ = self.tx.send(Cmd::SetAutostart(!auto));
+                } else {
+                    // No service yet: remember it for the first connect.
+                    self.prefs.start_with_windows = Some(!auto);
+                    self.save_prefs();
+                }
             }
             if setting_row(ui, "tray-login", t.tray_at_login, s.tray_task, pal) && idle {
                 let _ = self.tx.send(Cmd::SetTrayAtLogin(!s.tray_task));
@@ -836,10 +869,10 @@ impl eframe::App for App {
                     }
                 });
             } else {
-                let mode = if s.custom {
-                    t.settings_custom
-                } else {
-                    t.settings_default
+                let mode = match s.source {
+                    Source::Network => t.settings_network_profile,
+                    Source::Custom => t.settings_custom,
+                    Source::Default => t.settings_default,
                 };
                 let line = if on && !s.svc.network.is_empty() {
                     format!("{mode}  ·  {}: {}", t.settings_network, s.svc.network)

@@ -46,13 +46,13 @@ with a focus on being **dead simple** (one toggle) and **safe for games** (game 
 - **Reconnects by itself.** If the packet engine or the service stops unexpectedly, it is restarted automatically.
 - **Follows you between networks.** Switch from Wi-Fi to cable (or to another Wi-Fi) and Splinter uses the settings it
   found for that network, or searches new ones automatically.
-- **Finds what works on your ISP.** *Find the best settings* tests about twenty methods against blocked sites and keeps the lightest one that works.
-- **zapret-style techniques and chains.** Multi-position splits (`multisplit` / `multidisorder`), decoys with a wrong
+- **Finds what works on your ISP.** *Find the best settings* tests over twenty methods against blocked sites and keeps the lightest one that works.
+- **zapret-style techniques and chains.** Multi-position splits (`multisplit` / `multidisorder`), TLS record splitting (`tlsrec`), decoys with a wrong
   sequence number or checksum, automatic decoy TTL, decoys before every part (`fakedsplit`), HTTP header tricks, and
   per-site *chains* that use a different method for, say, Discord than for everything else.
 - **IPv6.** Packets with IPv6 extension headers are handled, `splinter test -6` and the finder test IPv6 too, and DNS-over-HTTPS falls back to IPv6 resolvers.
-- **Encrypted DNS for the whole system.** Every DNS query is answered over HTTPS (Cloudflare, Google or Quad9, whichever responds), with a plain-DNS fallback.
-- **Discord, including voice.** Also handles QUIC (HTTP/3) and Discord's voice connection setup.
+- **Encrypted DNS for the whole system, cached and raced.** Every DNS query is answered over HTTPS (Cloudflare, Google or Quad9, whichever responds fastest), cached in memory for its TTL, with a plain-DNS fallback.
+- **Discord, including voice.** Also handles QUIC v1/v2 (HTTP/3) and Discord's voice connection setup.
 - **Game safe.** Only a handful of specific packets are ever inspected; all other traffic stays in the kernel.
 - **Site tester.** `splinter test` shows which sites are blocked right now.
 - **Single exe.** Plus the WinDivert driver files next to it. Nothing to install system-wide except the optional service.
@@ -110,6 +110,7 @@ splinter presets          list presets
 | `-p, --preset <NAME>` | Start from a preset instead of `splinter.toml` |
 | `--split <N>` / `--split-sni` | Split after N bytes, or inside the TLS server name |
 | `--split-pos <LIST>` | Split at several positions, e.g. `1,midsld` (see below) |
+| `--tlsrec <LIST>` | Split the TLS ClientHello *record* into several TLS records, e.g. `midsld` or `1,midsld` (numbers count from the start of the record body). Works alone or with any other option |
 | `--no-reverse` | Send split parts in normal order |
 | `--fake-ttl <TTL>` / `--no-fake` | TTL of the decoy packets, or disable all decoys |
 | `--auto-ttl <DELTA>` | Decoy TTL = hops to the server minus DELTA, learned per server |
@@ -139,12 +140,13 @@ splinter presets          list presets
 | `fake-badseq` | 2-byte reversed split + decoys with a wrong sequence number (no TTL tuning needed) |
 | `autottl` | 2-byte reversed split + decoys whose TTL is picked per server |
 | `chain` | `turkey` for most sites, a heavier fake + multidisorder chain for Discord and Roblox (experimental) |
+| `tlsrec` | TLS record split in the middle of the domain, DoH; no decoys and no reordering (gentle on servers and games, a little more CPU) |
 | `dns-only` | Only encrypted DNS |
 
 ### Strategy chains and split positions
 
 `splinter.toml` can hold a chain of rules, like zapret's `--new` profiles. The first rule whose `hosts` (suffix match),
-`ports` and `protocols` (`tls`, `http`) match a connection decides how it is handled; other connections use the
+`ports` and `protocols` (`tls`, `http`, `quic`, `udp`) match a connection decides how it is handled; other connections use the
 top-level settings.
 
 ```toml
@@ -166,7 +168,7 @@ fake_repeats = 2
 ```
 
 Settings found per network are kept in `splinter-networks.toml`, app preferences in `splinter-app.toml`; both sit
-next to the exe. Order of use: the profile for the current network, else `splinter.toml`, else `turkey`.
+next to the exe. Order of use: the profile for the current network or `splinter.toml` (whichever was updated more recently), else `turkey`.
 
 The defaults are tuned for Turkey, where Splinter was first tested, but the techniques are generic. On other
 networks, run *Find the best settings*; contributions of presets for other countries are welcome.
@@ -181,10 +183,17 @@ Windows network stack, change them and put them back. In short:
 | **TCP split** | The first TLS/HTTP packet is cut in two (after 2 bytes, or inside the site name), so the name is never whole in one packet. |
 | **Reverse order** | The second piece is sent first. Servers reassemble it, many DPI boxes do not. |
 | **Multi-split** | The request can be cut at several places (byte 1, the host name, the middle of the domain...), in order or last-to-first. |
+| **TLS record split** (`tlsrec`) | The ClientHello is re-wrapped into two or more valid TLS records, cut inside the site name. Servers join them; DPI boxes that only read the first record do not see the name. |
 | **Decoy packet** | A fake request for a harmless site is sent first with a low TTL: it reaches the DPI box but expires before the server. |
 | **Decoy fooling** | Instead of (or with) a low TTL, decoys can carry a wrong sequence number or checksum, or no ACK, so the server ignores them. With *auto TTL* the TTL is chosen per server from the hop count seen in its SYN-ACK. |
-| **UDP decoys** | The same for the first QUIC packet and Discord's voice "IP discovery" packet. |
+| **UDP decoys** | The same for the first QUIC (v1/v2) packet and Discord's voice "IP discovery" packet. |
 | **Encrypted DNS** | DNS queries are answered locally over DNS-over-HTTPS, so they cannot be read or poisoned. |
+| **DNS cache + racing** | Answers are kept in memory for their TTL (5 s – 1 h, failures 15 s). Each query goes to the last fastest resolver; if it has not answered in ~220 ms the others race it and the winner is remembered. |
+
+**About `tlsrec`.** Inserting record headers makes the connection a few bytes longer than Windows thinks it is,
+so Splinter tracks such connections and translates their TCP sequence and acknowledgment (and SACK) numbers until
+they close. While `tlsrec` is on, every packet of port-443 TCP connections passes through Splinter instead of only
+the first one: downloads cost a little CPU. Other TCP and all UDP traffic (games) is not affected.
 
 Details: [docs/how-it-works.md](docs/how-it-works.md). About Encrypted Client Hello: [docs/ECH.md](docs/ECH.md).
 
@@ -192,7 +201,7 @@ Details: [docs/how-it-works.md](docs/how-it-works.md). About Encrypted Client He
 
 Splinter only ever looks at:
 
-- outgoing TCP packets to ports 80/443 (plus ports you add to chain rules) that **start** a TLS or HTTP request,
+- outgoing TCP packets to ports 80/443 (plus ports you add to chain rules) that **start** a TLS or HTTP request (or all TCP packets on TLS ports only when `tlsrec` is enabled),
 - incoming SYN-ACKs from those ports, only when *auto TTL* is used (they are passed on unchanged),
 - outgoing DNS queries (UDP 53),
 - the first QUIC packet of a connection (UDP 443),
@@ -212,7 +221,7 @@ No. Your traffic goes directly to the sites you visit, from your own IP. Splinte
 reading the site name in the first packet. It gives you no anonymity.
 
 **Is it fast?**
-Yes. Only the first packet of each connection is touched. There is no server in between.
+Yes. Only the first packet of each connection is touched (except when `tlsrec` is opted into), and repeated DNS queries are served from memory. There is no server in between.
 
 **Why does it need Administrator rights?**
 Loading a packet driver requires them. The app asks via the normal UAC prompt.
@@ -240,6 +249,8 @@ That depends on where you live. You are responsible for how you use it.
 - **ECH** cannot be added by Splinter; it depends on browser and site support (see [docs/ECH.md](docs/ECH.md)).
 - **DPI changes.** Providers update their equipment; a method that works today may stop working. Re-run the finder.
 - **Not anonymity.** See the FAQ.
+- **`tlsrec` and CPU.** With `tlsrec` enabled all HTTPS (TCP 443) packets go through user space; on very fast
+  connections this is measurable. The strategy finder tries `tlsrec` only after zero-conntrack methods fail.
 
 ## Building from source
 

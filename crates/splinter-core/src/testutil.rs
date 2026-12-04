@@ -119,3 +119,27 @@ pub fn dns_response(txid: u16) -> Vec<u8> {
     r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
     r
 }
+
+/// IPv4 TCP packet with explicit ACK number, flags and options
+/// (`options.len()` must be a multiple of 4).
+#[allow(clippy::too_many_arguments)]
+pub fn ipv4_tcp_full(
+    src: [u8; 4],
+    dst: [u8; 4],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> Vec<u8> {
+    assert_eq!(options.len() % 4, 0);
+    let mut t = tcp(sport, dport, seq, &[]);
+    t[8..12].copy_from_slice(&ack.to_be_bytes());
+    t[12] = ((5 + options.len() / 4) as u8) << 4;
+    t[13] = flags;
+    t.extend_from_slice(options);
+    t.extend_from_slice(payload);
+    ipv4(packet::PROTO_TCP, src, dst, &t)
+}

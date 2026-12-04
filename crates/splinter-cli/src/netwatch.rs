@@ -4,6 +4,8 @@
 //! A network is identified by the interface Windows routes internet traffic
 //! through, the /24 of its IPv4 address and, on Wi-Fi, the network name.
 //! Nothing is sent: a connected UDP socket only asks the OS for a route.
+//! The Wi-Fi name comes from the native WLAN API (UTF-16, no subprocess),
+//! so names with Turkish letters stay intact.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -84,17 +86,64 @@ fn best_interface() -> Option<u32> {
     None
 }
 
-/// Name of the connected Wi-Fi network, from `netsh wlan show interfaces`.
+/// Name of the connected Wi-Fi network, read with the WLAN API.
 #[cfg(windows)]
 fn wifi_name() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let out = std::process::Command::new("netsh")
-        .args(["wlan", "show", "interfaces"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    parse_ssid(&String::from_utf8_lossy(&out.stdout))
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::WiFi::{
+        wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
+        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
+    };
+    const WLAN_API_VERSION_2: u32 = 2;
+    // SAFETY: standard WLAN API use; every buffer the API allocates is freed
+    // with WlanFreeMemory and the client handle is closed before returning.
+    unsafe {
+        let mut negotiated = 0u32;
+        let mut client: HANDLE = null_mut();
+        if WlanOpenHandle(WLAN_API_VERSION_2, null(), &mut negotiated, &mut client) != 0 {
+            return None; // no WLAN service (e.g. a desktop without Wi-Fi)
+        }
+        let mut found = None;
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = null_mut();
+        if WlanEnumInterfaces(client, null(), &mut list) == 0 && !list.is_null() {
+            let count = (*list).dwNumberOfItems as usize;
+            let first: *const WLAN_INTERFACE_INFO =
+                std::ptr::addr_of!((*list).InterfaceInfo).cast();
+            for i in 0..count {
+                let info = &*first.add(i);
+                if info.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                let mut size = 0u32;
+                let mut data: *mut c_void = null_mut();
+                let r = WlanQueryInterface(
+                    client,
+                    &info.InterfaceGuid,
+                    wlan_intf_opcode_current_connection,
+                    null(),
+                    &mut size,
+                    &mut data,
+                    null_mut(),
+                );
+                if r == 0 && !data.is_null() {
+                    let attrs = &*data.cast::<WLAN_CONNECTION_ATTRIBUTES>();
+                    let ssid = &attrs.wlanAssociationAttributes.dot11Ssid;
+                    let len = (ssid.uSSIDLength as usize).min(ssid.ucSSID.len());
+                    found = decode_ssid(&ssid.ucSSID[..len], &attrs.strProfileName);
+                    WlanFreeMemory(data);
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            WlanFreeMemory(list.cast());
+        }
+        WlanCloseHandle(client, null());
+        found
+    }
 }
 
 #[cfg(not(windows))]
@@ -102,14 +151,25 @@ fn wifi_name() -> Option<String> {
     None
 }
 
-/// Finds `SSID : name` (not `BSSID`) in netsh output. The label is not
-/// translated by Windows, so this works on every display language.
-pub fn parse_ssid(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        let v = v.trim();
-        (k.trim() == "SSID" && !v.is_empty()).then(|| v.to_string())
-    })
+/// The Wi-Fi name from its raw SSID bytes, which are UTF-8 on nearly every
+/// router. If they are not (some old routers use a legacy code page), use
+/// the profile name Windows keeps for the network, which is proper UTF-16.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn decode_ssid(raw: &[u8], profile: &[u16]) -> Option<String> {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+    let end = profile
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(profile.len());
+    let name = String::from_utf16_lossy(&profile[..end]);
+    if !name.is_empty() {
+        return Some(name);
+    }
+    (!raw.is_empty()).then(|| String::from_utf8_lossy(raw).into_owned())
 }
 
 /// Debounced change detector. Call [`Watcher::poll`] every few seconds.
@@ -196,14 +256,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ssid_from_netsh() {
-        let text = "\r\n    Name                   : Wi-Fi\r\n    SSID                   : Home Net\r\n    BSSID                  : aa:bb:cc:dd:ee:ff\r\n";
-        assert_eq!(parse_ssid(text).as_deref(), Some("Home Net"));
+    fn ssid_decoding_keeps_turkish_letters() {
+        let utf8 = "TürkTelekom_Şahin".as_bytes();
+        assert_eq!(decode_ssid(utf8, &[]).as_deref(), Some("TürkTelekom_Şahin"));
+        // CP1254 "Ş" (0xDE) is not UTF-8: the UTF-16 profile name is used.
+        let profile: Vec<u16> = "Ev Ağı".encode_utf16().chain([0, 0, 0]).collect();
         assert_eq!(
-            parse_ssid("There is no wireless interface on the system."),
-            None
+            decode_ssid(&[b'E', 0xDE], &profile).as_deref(),
+            Some("Ev Ağı")
         );
-        assert_eq!(parse_ssid("    SSID : \r\n"), None);
+        // Neither usable: lossy, but never empty-handed when bytes exist.
+        assert!(decode_ssid(&[0xff], &[0]).is_some());
+        assert_eq!(decode_ssid(&[], &[0]), None);
     }
 
     fn net(k: &str) -> NetId {

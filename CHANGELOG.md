@@ -5,6 +5,30 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
+### Added
+- **In-memory DNS cache** for DoH answers (1024 entries, LRU): TTLs clamped to 5 s – 1 h, NXDOMAIN/NODATA kept
+  15 s, SERVFAIL and truncated answers never cached; cached replies preserve the query's ID/case and age record TTLs.
+  The cache starts empty on every connect and network change.
+- **Racing DoH**: queries go to the last fastest resolver first; after ~220 ms without an answer (or at once on
+  the first query or after a failure) the other resolvers race in parallel and the fastest valid answer wins.
+- **TLS record splitting (`tlsrec`)**: the ClientHello's TLS record is re-wrapped into two or more valid records at
+  `--tlsrec <LIST>` positions (numbers count from the record body; `host`/`sni`, `midhost`, `endhost`, `sld`, `midsld`
+  with `+N`/`-N`). Works alone or combined with TCP splitting, reverse order and decoys; connections are tracked
+  and their sequence/ACK/SACK numbers translated (including retransmissions); new `tlsrec` preset and fallback finder candidates.
+- **QUIC v2** (RFC 9369) Initial packet recognition alongside QUIC v1, plus chain rule and `fake_repeats` support for UDP decoys.
+- **Log rotation**: `splinter.log` rotates to `splinter.log.old` on startup once it exceeds 2 MB.
+
+### Fixed
+- Tightened DoH timeouts, added dead-resolver cooldown, cached IPv6 route checks, and expanded bounded DoH worker pool so slow resolvers never stall system DNS.
+- Prevented self-capture loops when a plain-DNS fallback is configured on port 53 while DoH is active.
+- Resolved priority conflicts between `splinter.toml` and `splinter-networks.toml` (most recently updated wins) and displayed the active configuration source accurately in the app.
+- Replaced `netsh` parsing with native Win32 WLAN API (`wlanapi`) so Turkish and non-ASCII Wi-Fi SSIDs are preserved without spawning subprocesses.
+- Allowed non-elevated second launches to signal the running tray instance without triggering a redundant UAC prompt.
+- Removed the `"Splinter tray"` scheduled task during `splinter uninstall` and stored pre-install autostart toggles without prematurely installing the service.
+- Assigned distinct IPv4 Identification values across injected decoy and split segments and guarded against 16-bit packet length overflows on oversized LSO segments.
+
 ## [0.2.1] - 2026-12-01
 
 ### Added
@@ -47,6 +71,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - First version: WinDivert packet loop, 2-byte reversed TCP split, TTL decoy, DNS redirect to a resolver on a
   non-standard port, `turkey` preset matching the GoodbyeDPI-Turkey setup.
 
-[Unreleased]: https://github.com/furkanguclu/Splinter/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/furkanguclu/Splinter/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/furkanguclu/Splinter/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/furkanguclu/Splinter/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/furkanguclu/Splinter/releases/tag/v0.2.0

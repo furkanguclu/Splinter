@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::net::{SocketAddrV4, SocketAddrV6};
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::str::FromStr;
 
 /// Where to cut the first TLS/HTTP segment.
@@ -192,12 +192,17 @@ impl fmt::Display for Fooling {
     }
 }
 
-/// Application protocol of a TCP connection, for [`ChainRule`] matching.
+/// Application protocol of a connection, for [`ChainRule`] matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum L7 {
     Tls,
     Http,
+    /// QUIC Initial packets (UDP 443). Their server name is encrypted, so
+    /// only rules without `hosts` can match them.
+    Quic,
+    /// Other UDP traffic Splinter handles (Discord voice discovery).
+    Udp,
 }
 
 /// How the first TLS ClientHello / HTTP request of a connection is reshaped.
@@ -227,6 +232,11 @@ pub struct Desync {
     pub host_case: bool,
     /// HTTP: mix the case of the host name (`ExAmPlE.cOm`).
     pub host_mix: bool,
+    /// TLS: split the ClientHello's TLS record into several records at these
+    /// positions (zapret `tlsrec`). Numbers count from the start of the
+    /// record body (after the 5-byte record header); markers such as
+    /// `midsld` point into the host name as usual.
+    pub tlsrec_pos: Vec<SplitPos>,
 }
 
 impl Default for Desync {
@@ -243,6 +253,7 @@ impl Default for Desync {
             fake_split: false,
             host_case: false,
             host_mix: false,
+            tlsrec_pos: Vec::new(),
         }
     }
 }
@@ -258,9 +269,48 @@ impl Desync {
         !self.split_pos.is_empty() || self.split_at > 0 || self.split_at_sni
     }
 
+    /// True if UDP decoys can be fooled: by TTL, or by a wrong checksum.
+    /// (Sequence and ACK fooling do not exist for UDP.)
+    pub fn udp_decoys(&self) -> bool {
+        self.fake_ttl.is_some()
+            || self.auto_ttl.is_some()
+            || self.fooling.contains(&Fooling::BadSum)
+    }
+
     /// True if this profile changes anything.
     pub fn active(&self) -> bool {
-        self.splits() || self.sends_decoys() || self.host_case || self.host_mix
+        self.splits() || self.sends_decoys() || self.host_case || self.host_mix || self.tlsrec()
+    }
+
+    /// True if TLS records are split.
+    pub fn tlsrec(&self) -> bool {
+        !self.tlsrec_pos.is_empty()
+    }
+
+    /// Offsets in a TLS payload of `len` bytes where a new record starts,
+    /// ascending and unique. `host` is the SNI and its offset in the payload.
+    /// Numeric positions count from the record body (`1` = after its first
+    /// byte); only cuts strictly inside the body are returned.
+    pub fn tlsrec_points(&self, len: usize, host: Option<(usize, &str)>) -> Vec<usize> {
+        let h = crate::tls::RECORD_HEADER;
+        let mut v: Vec<usize> = self
+            .tlsrec_pos
+            .iter()
+            .filter_map(|p| {
+                let p = match p.marker {
+                    Marker::Abs(n) => SplitPos {
+                        marker: Marker::Abs(n.saturating_add(h)),
+                        offset: p.offset,
+                    },
+                    _ => *p,
+                };
+                p.resolve(len, host)
+            })
+            .filter(|&c| c > h)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     /// Byte offsets where a payload of `len` bytes is cut, strictly inside
@@ -383,6 +433,9 @@ pub struct Strategy {
     pub host_case: bool,
     /// HTTP: mixed-case host name.
     pub host_mix: bool,
+    /// TLS record split positions (zapret `tlsrec`), e.g. `["midsld"]`.
+    /// Numbers count from the start of the record body.
+    pub tlsrec_pos: Vec<SplitPos>,
     /// Extra TCP ports treated like 443 (TLS). Ports of chain rules are added automatically.
     pub extra_tls_ports: Vec<u16>,
     /// Drop QUIC (HTTP/3) Initial packets so browsers fall back to TCP.
@@ -416,6 +469,7 @@ impl Default for Strategy {
             fake_split: false,
             host_case: false,
             host_mix: false,
+            tlsrec_pos: Vec::new(),
             extra_tls_ports: Vec::new(),
             block_quic: false,
             udp_fake: false,
@@ -491,6 +545,10 @@ pub const PRESETS: &[PresetInfo] = &[
         summary: "turkey for most sites, heavier fake + multidisorder chain for Discord and Roblox (experimental)",
     },
     PresetInfo {
+        name: "tlsrec",
+        summary: "Split the TLS record in the middle of the domain + encrypted DNS; no decoys, no reordering",
+    },
+    PresetInfo {
         name: "dns-only",
         summary: "Only DNS redirection to 77.88.8.8:1253, no TCP tricks",
     },
@@ -560,6 +618,14 @@ impl Strategy {
                 }],
                 ..turkey
             }),
+            "tlsrec" => Some(Strategy {
+                split_at: 0,
+                reverse: false,
+                fake_ttl: None,
+                udp_fake: false,
+                tlsrec_pos: vec![SplitPos::at(Marker::MidSld)],
+                ..turkey
+            }),
             "dns-only" => Some(Strategy {
                 https: false,
                 http: false,
@@ -576,9 +642,38 @@ impl Strategy {
         !self.doh.is_empty() || self.dns.enabled()
     }
 
+    /// Plain-DNS servers to fall back to when every DoH resolver fails:
+    /// the redirect targets, then Yandex on port 1253, IPv6 last.
+    ///
+    /// While DoH is active, servers on port 53 are left out: the main filter
+    /// captures every outbound UDP 53 packet, so Splinter's own fallback
+    /// query would be captured and handed back to DoH, looping forever.
+    pub fn plain_dns_fallback(&self) -> Vec<SocketAddr> {
+        let mut v: Vec<SocketAddr> = self.dns.v4.map(SocketAddr::V4).into_iter().collect();
+        v.push(SocketAddr::from(([77, 88, 8, 1], 1253)));
+        v.extend(self.dns.v6.map(SocketAddr::V6));
+        if !self.doh.is_empty() {
+            v.retain(|a| a.port() != crate::dns::DNS_PORT);
+        }
+        let mut seen = Vec::with_capacity(v.len());
+        v.retain(|a| {
+            let new = !seen.contains(a);
+            seen.push(*a);
+            new
+        });
+        v
+    }
+
     /// True if UDP decoys will actually be sent.
     pub fn udp_fake_enabled(&self) -> bool {
-        self.udp_fake && (self.fake_ttl.is_some() || self.auto_ttl.is_some())
+        self.udp_fake
+            && (self.desync().udp_decoys()
+                || self.chain.iter().any(|r| {
+                    let udp = r.protocols.is_empty()
+                        || r.protocols.contains(&L7::Quic)
+                        || r.protocols.contains(&L7::Udp);
+                    udp && r.hosts.is_empty() && r.desync.udp_decoys()
+                }))
     }
 
     /// The base desync profile (used for connections no chain rule matches).
@@ -595,6 +690,7 @@ impl Strategy {
             fake_split: self.fake_split,
             host_case: self.host_case,
             host_mix: self.host_mix,
+            tlsrec_pos: self.tlsrec_pos.clone(),
         }
     }
 
@@ -609,8 +705,16 @@ impl Strategy {
     }
 
     /// True if any profile learns hop counts from SYN-ACKs.
+    /// (UDP decoys can use learned hop counts too, but never trigger learning.)
     pub fn needs_syn_ack(&self) -> bool {
         self.tcp_enabled() && self.all_desyncs().any(|d| d.auto_ttl.is_some())
+    }
+
+    /// True if any profile splits TLS records. Such connections change
+    /// length on the wire, so every later packet of them (both ways) must go
+    /// through the engine to have its sequence/ACK numbers translated.
+    pub fn tracks_flows(&self) -> bool {
+        self.https && self.all_desyncs().any(|d| d.tlsrec())
     }
 
     /// TCP ports on which TLS ClientHellos are handled: 443, `extra_tls_ports`
@@ -618,7 +722,12 @@ impl Strategy {
     pub fn tls_ports(&self) -> Vec<u16> {
         let mut v = vec![443];
         v.extend(&self.extra_tls_ports);
-        v.extend(self.chain.iter().flat_map(|r| r.ports.iter().copied()));
+        v.extend(
+            self.chain
+                .iter()
+                .filter(|r| r.protocols.is_empty() || r.protocols.contains(&L7::Tls))
+                .flat_map(|r| r.ports.iter().copied()),
+        );
         v.retain(|&p| p != 80 && p != 0);
         v.sort_unstable();
         v.dedup();
@@ -749,6 +858,51 @@ mod tests {
     }
 
     #[test]
+    fn plain_fallback_never_uses_port_53_with_doh() {
+        let mut s = Strategy::preset("turkey").unwrap();
+        s.dns.v4 = Some("1.1.1.1:53".parse().unwrap());
+        s.dns.v6 = Some("[2606:4700:4700::1111]:53".parse().unwrap());
+        let fb = s.plain_dns_fallback();
+        assert!(fb.iter().all(|a| a.port() != 53), "{fb:?}");
+        assert_eq!(fb, vec!["77.88.8.1:1253".parse().unwrap()]);
+        // Without DoH, port 53 is fine: queries go out unprocessed.
+        s.doh.clear();
+        assert_eq!(s.plain_dns_fallback().len(), 3);
+        // Duplicates are dropped.
+        s.dns.v4 = Some("77.88.8.1:1253".parse().unwrap());
+        s.dns.v6 = None;
+        assert_eq!(s.plain_dns_fallback().len(), 1);
+    }
+
+    #[test]
+    fn udp_rules_and_ports() {
+        let s = Strategy {
+            fake_ttl: None,
+            udp_fake: true,
+            chain: vec![ChainRule {
+                ports: vec![8443],
+                protocols: vec![L7::Quic],
+                desync: Desync {
+                    fake_ttl: Some(4),
+                    ..Desync::default()
+                },
+                ..ChainRule::default()
+            }],
+            ..Strategy::preset("turkey").unwrap()
+        };
+        assert!(s.udp_fake_enabled(), "a QUIC rule enables UDP decoys");
+        assert_eq!(
+            s.tls_ports(),
+            vec![443],
+            "QUIC-only rule ports are not TCP ports"
+        );
+        assert_eq!(s.desync_for(L7::Quic, 443, None).1, "");
+        let mut no = s.clone();
+        no.chain[0].hosts = vec!["x.com".into()];
+        assert!(!no.udp_fake_enabled(), "host rules never match QUIC");
+    }
+
+    #[test]
     fn tcp_enabled_by_chain_only() {
         let s = Strategy {
             chain: vec![ChainRule {
@@ -823,5 +977,61 @@ mod tests {
         let partial: Strategy = toml::from_str("split_at = 3").unwrap();
         assert_eq!(partial.split_at, 3);
         assert!(partial.https);
+    }
+
+    #[test]
+    fn tlsrec_positions() {
+        let d = Desync {
+            tlsrec_pos: vec![
+                "1".parse().unwrap(),
+                "midsld".parse().unwrap(),
+                "sni+1".parse().unwrap(),
+            ],
+            ..Desync::default()
+        };
+        assert!(d.active() && d.tlsrec());
+        assert!(!d.splits() && !d.sends_decoys());
+        // Host "www.example.com" at offset 100 of a 300-byte payload.
+        let host = Some((100, "www.example.com"));
+        // 1 → after the first body byte (5 + 1); midsld → 100 + 4 + 3; sni+1 → 101.
+        assert_eq!(d.tlsrec_points(300, host), vec![6, 101, 107]);
+        // Without a host only the numeric position is left.
+        assert_eq!(d.tlsrec_points(300, None), vec![6]);
+        // Positions inside the record header or past the end are dropped.
+        let d = Desync {
+            tlsrec_pos: vec![
+                "0".parse().unwrap(),
+                "host-200".parse().unwrap(),
+                "500".parse().unwrap(),
+            ],
+            ..Desync::default()
+        };
+        assert!(d.tlsrec_points(300, host).is_empty());
+    }
+
+    #[test]
+    fn tlsrec_preset_and_flow_tracking() {
+        let s = Strategy::preset("tlsrec").unwrap();
+        assert_eq!(s.tlsrec_pos, vec![SplitPos::at(Marker::MidSld)]);
+        assert!(s.fake_ttl.is_none() && s.auto_ttl.is_none() && s.fooling.is_empty());
+        assert!(!s.reverse && s.split_pos.is_empty() && s.split_at == 0);
+        assert!(!s.doh.is_empty());
+        assert!(s.tcp_enabled() && s.tracks_flows());
+        assert_eq!(s.desync().tlsrec_pos, s.tlsrec_pos);
+        assert!(!Strategy::preset("turkey").unwrap().tracks_flows());
+        // A chain rule alone can turn it on.
+        let c = Strategy {
+            chain: vec![ChainRule {
+                hosts: vec!["x.com".into()],
+                desync: Desync {
+                    tlsrec_pos: vec![SplitPos::abs(1)],
+                    ..Desync::default()
+                },
+                ..ChainRule::default()
+            }],
+            ..Strategy::preset("dns-only").unwrap()
+        };
+        assert!(!c.tracks_flows(), "https off");
+        assert!(Strategy { https: true, ..c }.tracks_flows());
     }
 }

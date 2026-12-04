@@ -5,7 +5,7 @@ use crate::config;
 use crate::find;
 use crate::netwatch::{self, NetId};
 use crate::runtime::Runner;
-use crate::settings::{self, SvcPhase};
+use crate::settings::{self, Source, SvcPhase};
 use anyhow::{Context, Result};
 use splinter_core::Strategy;
 use std::ffi::OsString;
@@ -128,8 +128,22 @@ fn set_recovery(svc: &windows_service::service::Service) {
     }
 }
 
+/// Turns "start with Windows" on or off. Before the service exists the
+/// choice is only remembered and applied when it is installed on the
+/// first connect ([`install_first`]), instead of installing it early.
 pub fn set_auto_start(auto_start: bool) -> Result<()> {
+    if state() == State::NotInstalled {
+        let mut prefs = settings::load();
+        prefs.start_with_windows = Some(auto_start);
+        return settings::save(&prefs);
+    }
     install(auto_start)
+}
+
+/// Installs the service on the first connect, honouring a "start with
+/// Windows" choice made before (on by default, like most VPN apps).
+pub fn install_first() -> Result<()> {
+    install(settings::load().start_with_windows.unwrap_or(true))
 }
 
 fn wait_for(target: State, timeout: Duration) -> bool {
@@ -187,11 +201,16 @@ pub fn stop() -> Result<()> {
     Ok(())
 }
 
+/// Stops and deletes the service, and removes the "open in the tray at
+/// sign-in" task so nothing of Splinter starts with Windows any more.
 pub fn uninstall() -> Result<()> {
     stop()?;
     let m = manager(false)?;
     if let Ok(svc) = m.open_service(SERVICE_NAME, ServiceAccess::DELETE) {
         svc.delete().context("deleting the Splinter service")?;
+    }
+    if let Err(e) = crate::autostart::set(false) {
+        log::warn!("could not remove the sign-in task: {e:#}");
     }
     Ok(())
 }
@@ -271,6 +290,8 @@ struct Supervisor {
     retry: Option<(NetId, u32, Instant)>,
     failures: u32,
     next_restart: Instant,
+    /// Where the running settings came from (shown by the app).
+    source: Source,
 }
 
 fn net_label(net: Option<&NetId>) -> String {
@@ -286,6 +307,7 @@ impl Supervisor {
             retry: None,
             failures: 0,
             next_restart: Instant::now(),
+            source: Source::Default,
         }
     }
 
@@ -296,10 +318,11 @@ impl Supervisor {
     /// (Re)starts the engine with the settings for the current network.
     fn start_engine(&mut self) -> Result<()> {
         self.runner = None; // stops the old one first
-        let (strategy, source) = settings::strategy_for(self.watcher.network());
-        log::info!("starting ({source}): {}", crate::describe(&strategy));
+        let (strategy, why, source) = settings::strategy_for(self.watcher.network());
+        log::info!("starting ({why}): {}", crate::describe(&strategy));
         self.runner = Some(Runner::start(strategy)?);
-        settings::write_status(SvcPhase::Running, &self.label());
+        self.source = source;
+        settings::write_status(SvcPhase::Running, &self.label(), source);
         Ok(())
     }
 
@@ -421,7 +444,7 @@ impl Supervisor {
     fn spawn_finder(&mut self, net: NetId) {
         log::info!("searching the best settings for {}", net.label);
         self.stop();
-        settings::write_status(SvcPhase::Finding, &net.label);
+        settings::write_status(SvcPhase::Finding, &net.label, self.source);
         let base = config::load_or_default();
         let job = std::thread::Builder::new()
             .name("splinter-find".into())
@@ -487,7 +510,7 @@ fn run_service() -> Result<()> {
         let gone = sup.runner.is_none() && sup.finder.is_none();
         if gone && !settings::load().auto_reconnect {
             log::warn!("engine stopped and automatic reconnect is off; stopping the service");
-            settings::write_status(SvcPhase::Stopped, &sup.label());
+            settings::write_status(SvcPhase::Stopped, &sup.label(), sup.source);
             // Exit code 0: a clean stop, so Windows does not restart it either.
             handle.set_service_status(status(ServiceState::Stopped, 0))?;
             return Ok(());
@@ -495,7 +518,7 @@ fn run_service() -> Result<()> {
     }
     handle.set_service_status(status(ServiceState::StopPending, 0))?;
     sup.stop();
-    settings::write_status(SvcPhase::Stopped, &sup.label());
+    settings::write_status(SvcPhase::Stopped, &sup.label(), sup.source);
     log::info!("service stopped");
     handle.set_service_status(status(ServiceState::Stopped, 0))?;
     Ok(())

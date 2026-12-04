@@ -261,6 +261,44 @@ impl Packet {
         buf[o..o + 4].copy_from_slice(&ack.to_be_bytes());
     }
 
+    pub fn tcp_ack(&self, buf: &[u8]) -> u32 {
+        let o = self.l4 + 8;
+        u32::from_be_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]])
+    }
+
+    /// Rewrites every edge of the TCP SACK option (kind 5) with `f`.
+    /// Returns true if there was one. Checksums are not updated.
+    pub fn map_tcp_sack(&self, buf: &mut [u8], f: impl Fn(u32) -> u32) -> bool {
+        let mut i = self.l4 + 20;
+        let end = self.payload.min(buf.len());
+        let mut found = false;
+        while i < end {
+            match buf[i] {
+                0 => break,
+                1 => i += 1,
+                kind => {
+                    let Some(&len) = buf.get(i + 1) else { break };
+                    let len = usize::from(len);
+                    if len < 2 || i + len > end {
+                        break;
+                    }
+                    if kind == 5 {
+                        let mut e = i + 2;
+                        while e + 4 <= i + len {
+                            let v =
+                                u32::from_be_bytes([buf[e], buf[e + 1], buf[e + 2], buf[e + 3]]);
+                            buf[e..e + 4].copy_from_slice(&f(v).to_be_bytes());
+                            e += 4;
+                        }
+                        found = true;
+                    }
+                    i += len;
+                }
+            }
+        }
+        found
+    }
+
     /// Makes the TCP/UDP checksum wrong on purpose (call after
     /// [`fill_checksums`](Self::fill_checksums)). Servers drop such packets,
     /// many DPI boxes do not verify the checksum.
@@ -275,19 +313,46 @@ impl Packet {
 
     /// Builds a new packet with the same IP/transport headers and a different
     /// payload. Length fields are fixed up; checksums are NOT (call [`finalize`]).
-    pub fn with_payload(&self, buf: &[u8], payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.payload + payload.len());
+    ///
+    /// Returns `None` if the result would not fit the 16-bit IP / UDP length
+    /// fields (e.g. a large segment handed over by TCP segmentation offload).
+    pub fn with_payload(&self, buf: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
+        let total = self.payload + payload.len();
+        let ip_len = match self.version {
+            IpVersion::V4 => total,
+            IpVersion::V6 => total - 40,
+        };
+        let ip_len = u16::try_from(ip_len).ok()?;
+        let udp_len = u16::try_from(total - self.l4).ok()?;
+        let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&buf[..self.payload]);
         out.extend_from_slice(payload);
-        let total = out.len();
         match self.version {
-            IpVersion::V4 => put16(&mut out, 2, total as u16),
-            IpVersion::V6 => put16(&mut out, 4, (total - 40) as u16),
+            IpVersion::V4 => put16(&mut out, 2, ip_len),
+            IpVersion::V6 => put16(&mut out, 4, ip_len),
         }
         if self.transport == Transport::Udp {
-            put16(&mut out, self.l4 + 4, (total - self.l4) as u16);
+            put16(&mut out, self.l4 + 4, udp_len);
         }
-        out
+        Some(out)
+    }
+
+    /// IPv4 Identification field (`None` for IPv6, which has none).
+    pub fn ipv4_id(&self, buf: &[u8]) -> Option<u16> {
+        (self.version == IpVersion::V4).then(|| be16(buf, 4))
+    }
+
+    /// Sets the IPv4 Identification field and fixes only the IP header
+    /// checksum, so a deliberately wrong TCP/UDP checksum stays wrong.
+    /// Does nothing for IPv6.
+    pub fn set_ipv4_id(&self, buf: &mut [u8], id: u16) {
+        if self.version != IpVersion::V4 {
+            return;
+        }
+        put16(buf, 4, id);
+        put16(buf, 10, 0);
+        let c = checksum::finish(checksum::sum(&buf[..self.l4], 0));
+        put16(buf, 10, c);
     }
 
     /// Recomputes the IPv4 header checksum and the TCP/UDP checksum.
@@ -374,11 +439,43 @@ mod tests {
     fn with_payload_fixes_lengths() {
         let pkt = ipv4_udp([10, 0, 0, 2], [8, 8, 8, 8], 1234, 53, b"abcdef");
         let p = Packet::parse(&pkt).unwrap();
-        let mut out = p.with_payload(&pkt, b"xy");
+        let mut out = p.with_payload(&pkt, b"xy").unwrap();
         assert!(finalize(&mut out));
         let q = Packet::parse(&out).unwrap();
         assert_eq!(q.payload(&out), b"xy");
         assert!(checksums_valid(&out));
+    }
+
+    #[test]
+    fn with_payload_refuses_oversized() {
+        let pkt = ipv4_tcp([10, 0, 0, 2], [1, 2, 3, 4], 1, 443, 0, b"x");
+        let p = Packet::parse(&pkt).unwrap();
+        let big = vec![0u8; 0x1_0000];
+        assert!(p.with_payload(&pkt, &big).is_none());
+        let fits = vec![0u8; 0xFFFF - 40];
+        assert!(p.with_payload(&pkt, &fits).is_some());
+        let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let v6 = ipv6_tcp(src, src, 1, 443, 0, b"x");
+        let p6 = Packet::parse(&v6).unwrap();
+        assert!(p6.with_payload(&v6, &vec![0u8; 0xFFFF - 20]).is_some());
+        assert!(p6.with_payload(&v6, &vec![0u8; 0xFFFF - 19]).is_none());
+    }
+
+    #[test]
+    fn ipv4_id_keeps_l4_checksum() {
+        let mut pkt = ipv4_tcp([10, 0, 0, 2], [1, 2, 3, 4], 1, 443, 0, b"x");
+        let p = Packet::parse(&pkt).unwrap();
+        p.corrupt_l4_checksum(&mut pkt);
+        let l4_sum = pkt[p.l4 + 16..p.l4 + 18].to_vec();
+        p.set_ipv4_id(&mut pkt, 0xBEEF);
+        assert_eq!(p.ipv4_id(&pkt), Some(0xBEEF));
+        assert_eq!(
+            pkt[p.l4 + 16..p.l4 + 18],
+            l4_sum[..],
+            "TCP checksum untouched"
+        );
+        // IPv4 header checksum is valid again.
+        assert_eq!(checksum::finish(checksum::sum(&pkt[..20], 0)), 0);
     }
 
     /// Inserts an 8-byte IPv6 extension header of type `ext` after the fixed header.
@@ -429,5 +526,53 @@ mod tests {
         assert!(checksums_valid(&pkt));
         p.corrupt_l4_checksum(&mut pkt);
         assert!(!checksums_valid(&pkt));
+    }
+
+    #[test]
+    fn sack_edges_are_mapped() {
+        // MSS, NOP, NOP, SACK with two blocks, NOP padding.
+        let mut opt = vec![2, 4, 5, 0xb4, 1, 1, 5, 18];
+        for v in [10u32, 20, 30, 40] {
+            opt.extend(v.to_be_bytes());
+        }
+        opt.extend([1, 1, 1, 1]);
+        let mut pkt = ipv4_tcp_full(
+            [1, 2, 3, 4],
+            [10, 0, 0, 2],
+            443,
+            5000,
+            1,
+            99,
+            TCP_ACK,
+            &opt,
+            b"hi",
+        );
+        let p = Packet::parse(&pkt).unwrap();
+        assert_eq!(p.tcp_ack(&pkt), 99);
+        assert_eq!(p.payload(&pkt), b"hi");
+        assert!(p.map_tcp_sack(&mut pkt, |v| v + 1));
+        let o = p.l4 + 28;
+        let got: Vec<u32> = (0..4)
+            .map(|i| u32::from_be_bytes(pkt[o + 4 * i..o + 4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(got, vec![11, 21, 31, 41]);
+        assert_eq!(pkt[p.l4 + 22..p.l4 + 24], [0x05, 0xb4], "MSS untouched");
+        // No options, or a broken length: nothing happens.
+        let mut plain = ipv4_tcp([1, 2, 3, 4], [10, 0, 0, 2], 443, 5000, 1, b"x");
+        let q = Packet::parse(&plain).unwrap();
+        assert!(!q.map_tcp_sack(&mut plain, |v| v + 1));
+        let mut bad = ipv4_tcp_full(
+            [1, 2, 3, 4],
+            [10, 0, 0, 2],
+            443,
+            5000,
+            1,
+            0,
+            TCP_ACK,
+            &[5, 40, 0, 0],
+            b"",
+        );
+        let q = Packet::parse(&bad).unwrap();
+        assert!(!q.map_tcp_sack(&mut bad, |v| v + 1));
     }
 }

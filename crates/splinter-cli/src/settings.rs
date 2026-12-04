@@ -43,6 +43,9 @@ pub struct AppSettings {
     /// When the computer joins a network without a saved profile, run the
     /// strategy finder for it automatically.
     pub auto_find_on_network_change: bool,
+    /// "Connect when Windows starts", chosen before the service exists.
+    /// Used when the service is installed on the first connect.
+    pub start_with_windows: Option<bool>,
 }
 
 impl Default for AppSettings {
@@ -52,6 +55,7 @@ impl Default for AppSettings {
             theme: Theme::Dark,
             auto_reconnect: true,
             auto_find_on_network_change: true,
+            start_with_windows: None,
         }
     }
 }
@@ -91,6 +95,10 @@ pub struct NetworkProfile {
     /// How the strategy was chosen.
     #[serde(default)]
     pub note: String,
+    /// When it was saved (Unix seconds; 0 for entries from older versions).
+    /// A `splinter.toml` edited after this wins over the profile.
+    #[serde(default)]
+    pub saved_at: u64,
     pub strategy: Strategy,
 }
 
@@ -140,6 +148,7 @@ pub fn save_profile(net: &NetId, strategy: &Strategy, note: &str) -> Result<()> 
         NetworkProfile {
             label: net.label.clone(),
             note: note.to_string(),
+            saved_at: unix_now(),
             strategy: strategy.clone(),
         },
     );
@@ -156,22 +165,93 @@ pub fn forget_profiles() -> Result<usize> {
     Ok(n)
 }
 
-/// The strategy to run on `net`: its profile, else splinter.toml, else `turkey`.
-pub fn strategy_for(net: Option<&NetId>) -> (Strategy, String) {
-    if let Some(prof) = net.and_then(profile_for) {
-        let label = if prof.label.is_empty() {
-            "this network".to_string()
-        } else {
-            prof.label.clone()
-        };
-        return (prof.strategy, format!("saved profile for {label}"));
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Last modification of `splinter.toml` (Unix seconds), if it exists.
+fn config_mtime() -> Option<u64> {
+    let m = std::fs::metadata(config::path()).ok()?.modified().ok()?;
+    Some(
+        m.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
+}
+
+/// Where the running settings come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Source {
+    /// The built-in `turkey` preset.
+    #[default]
+    Default,
+    /// `splinter.toml`.
+    Custom,
+    /// The profile saved for the current network.
+    Network,
+}
+
+impl Source {
+    fn word(self) -> &'static str {
+        match self {
+            Source::Default => "default",
+            Source::Custom => "custom",
+            Source::Network => "network",
+        }
     }
-    let source = if config::path().exists() {
-        config::FILE_NAME.to_string()
-    } else {
-        "turkey preset".to_string()
-    };
-    (config::load_or_default(), source)
+
+    fn parse(w: &str) -> Self {
+        match w {
+            "custom" => Source::Custom,
+            "network" => Source::Network,
+            _ => Source::Default,
+        }
+    }
+}
+
+/// Picks the source from the profile's save time and `splinter.toml`'s
+/// modification time: the more recent one wins (a profile wins a tie, since
+/// `splinter find` writes both, the file first).
+pub fn choose_source(profile_saved: Option<u64>, config_modified: Option<u64>) -> Source {
+    match (profile_saved, config_modified) {
+        (Some(p), Some(c)) if c > p => Source::Custom,
+        (Some(_), _) => Source::Network,
+        (None, Some(_)) => Source::Custom,
+        (None, None) => Source::Default,
+    }
+}
+
+/// The strategy to run on `net` and a description of where it came from:
+/// the network's profile or `splinter.toml`, whichever is newer, else the
+/// `turkey` preset.
+pub fn strategy_for(net: Option<&NetId>) -> (Strategy, String, Source) {
+    let profile = net.and_then(profile_for);
+    match choose_source(profile.as_ref().map(|p| p.saved_at), config_mtime()) {
+        Source::Network => {
+            let prof = profile.expect("chosen only when present");
+            let label = if prof.label.is_empty() {
+                "this network".to_string()
+            } else {
+                prof.label.clone()
+            };
+            (
+                prof.strategy,
+                format!("saved profile for {label}"),
+                Source::Network,
+            )
+        }
+        Source::Custom => (
+            config::load_or_default(),
+            config::FILE_NAME.to_string(),
+            Source::Custom,
+        ),
+        Source::Default => (
+            config::load_or_default(),
+            "turkey preset".to_string(),
+            Source::Default,
+        ),
+    }
 }
 
 // ---- status written by the service ----
@@ -192,13 +272,15 @@ pub enum SvcPhase {
 pub struct SvcStatus {
     pub phase: SvcPhase,
     pub network: String,
+    /// Where the service's running settings came from.
+    pub source: Source,
 }
 
 fn status_path() -> PathBuf {
     config::exe_dir().join(STATUS_FILE)
 }
 
-pub fn write_status(phase: SvcPhase, network: &str) {
+pub fn write_status(phase: SvcPhase, network: &str, source: Source) {
     let word = match phase {
         SvcPhase::Unknown => "unknown",
         SvcPhase::Running => "running",
@@ -207,7 +289,11 @@ pub fn write_status(phase: SvcPhase, network: &str) {
     };
     let _ = std::fs::write(
         status_path(),
-        format!("phase={word}\nnetwork={}\n", network.replace('\n', " ")),
+        format!(
+            "phase={word}\nnetwork={}\nsource={}\n",
+            network.replace('\n', " "),
+            source.word()
+        ),
     );
 }
 
@@ -224,6 +310,7 @@ pub fn parse_status(text: &str) -> SvcStatus {
                 }
             }
             Some(("network", v)) => st.network = v.trim().to_string(),
+            Some(("source", v)) => st.source = Source::parse(v.trim()),
             _ => {}
         }
     }
@@ -247,6 +334,7 @@ mod tests {
             theme: Theme::Light,
             auto_reconnect: false,
             auto_find_on_network_change: true,
+            start_with_windows: Some(false),
         };
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(text.contains("language = \"tr\""), "{text}");
@@ -265,6 +353,7 @@ mod tests {
             NetworkProfile {
                 label: "Home".into(),
                 note: "found".into(),
+                saved_at: 1_800_000_000,
                 strategy: Strategy::preset("chain").unwrap(),
             },
         );
@@ -273,10 +362,29 @@ mod tests {
     }
 
     #[test]
+    fn newer_settings_win() {
+        assert_eq!(choose_source(None, None), Source::Default);
+        assert_eq!(choose_source(None, Some(5)), Source::Custom);
+        assert_eq!(choose_source(Some(10), None), Source::Network);
+        assert_eq!(choose_source(Some(10), Some(10)), Source::Network, "tie");
+        assert_eq!(
+            choose_source(Some(10), Some(11)),
+            Source::Custom,
+            "edited later"
+        );
+        assert_eq!(
+            choose_source(Some(0), Some(1)),
+            Source::Custom,
+            "old profile"
+        );
+    }
+
+    #[test]
     fn status_parsing() {
-        let st = parse_status("phase=finding\nnetwork=Home Wi-Fi\n");
+        let st = parse_status("phase=finding\nnetwork=Home Wi-Fi\nsource=network\n");
         assert_eq!(st.phase, SvcPhase::Finding);
         assert_eq!(st.network, "Home Wi-Fi");
+        assert_eq!(st.source, Source::Network);
         assert_eq!(parse_status("garbage").phase, SvcPhase::Unknown);
     }
 }

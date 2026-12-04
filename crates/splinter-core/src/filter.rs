@@ -90,6 +90,19 @@ fn tcp_part(s: &Strategy) -> Option<String> {
             public("Src")
         ));
     }
+    if s.tracks_flows() {
+        // TLS record splitting changes the stream length: every later packet
+        // of those connections needs its sequence (outbound) or ACK/SACK
+        // (inbound) numbers translated, so all of them come to user space.
+        let ports = s.tls_ports();
+        out.push_str(&format!(
+            " or (outbound and tcp and ({}) and {}) or (inbound and tcp and tcp.Ack and ({}) and {})",
+            port_list("tcp.DstPort", &ports),
+            public_destination(),
+            port_list("tcp.SrcPort", &ports),
+            public("Src")
+        ));
+    }
     Some(out)
 }
 
@@ -162,11 +175,12 @@ pub fn main_filter(s: &Strategy) -> Option<String> {
     ))
 }
 
-/// QUIC Initial packets (long header, version 1). Opened with the DROP flag.
+/// QUIC long-header packets of version 1 or 2 (RFC 9369). Opened with the
+/// DROP flag: blocking them makes browsers fall back to TCP.
 pub fn quic_filter() -> &'static str {
     "outbound and !impostor and !loopback and udp and udp.DstPort == 443 \
      and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 \
-     and udp.Payload32[1b] == 0x01"
+     and (udp.Payload32[1b] == 0x00000001 or udp.Payload32[1b] == 0x6B3343CF)"
 }
 
 #[cfg(test)]
@@ -252,5 +266,16 @@ mod tests {
     fn nothing_enabled() {
         assert!(main_filter(&Strategy::default()).is_none());
         assert!(balanced(quic_filter()));
+        assert!(quic_filter().contains("0x6B3343CF"), "QUIC v2");
+    }
+
+    #[test]
+    fn tlsrec_catches_whole_connections() {
+        let f = main_filter(&Strategy::preset("tlsrec").unwrap()).unwrap();
+        assert!(balanced(&f));
+        assert!(f.contains("inbound and tcp and tcp.Ack and (tcp.SrcPort == 443)"));
+        assert!(f.contains("(outbound and tcp and (tcp.DstPort == 443) and"));
+        let t = main_filter(&Strategy::preset("turkey").unwrap()).unwrap();
+        assert!(!t.contains("tcp.SrcPort == 443"));
     }
 }
