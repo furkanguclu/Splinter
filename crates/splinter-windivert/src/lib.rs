@@ -29,6 +29,31 @@ pub const LAYER_NETWORK: i32 = 0;
 /// `WINDIVERT_FLAG_DROP`: matching packets are dropped in the kernel.
 pub const FLAG_DROP: u64 = 0x0002;
 const SHUTDOWN_BOTH: i32 = 0x3;
+/// `WINDIVERT_BATCH_MAX`: most packets one `WinDivertSendEx` call takes.
+pub const BATCH_MAX: usize = 0xFF;
+
+/// `WINDIVERT_PARAM`: driver queue settings of a handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Param {
+    /// Packets that may wait for `recv` (default 4096, 32 ..= 16384).
+    QueueLength = 0,
+    /// Milliseconds a packet may wait before it can be dropped (default 2000, 100 ..= 16000).
+    QueueTime = 1,
+    /// Bytes that may wait (default 4 MiB, 64 KiB ..= 32 MiB).
+    QueueSize = 2,
+}
+
+impl Param {
+    /// Largest value the driver accepts.
+    pub const fn max(self) -> u64 {
+        match self {
+            Param::QueueLength => 16_384,
+            Param::QueueTime => 16_000,
+            Param::QueueSize => 33_554_432,
+        }
+    }
+}
 
 /// `WINDIVERT_ADDRESS` (80 bytes). Only the bits Splinter needs are exposed.
 #[repr(C)]
@@ -84,6 +109,17 @@ impl Address {
 type OpenFn = unsafe extern "C" fn(*const c_char, i32, i16, u64) -> Handle;
 type RecvFn = unsafe extern "C" fn(Handle, *mut c_void, u32, *mut u32, *mut Address) -> i32;
 type SendFn = unsafe extern "C" fn(Handle, *const c_void, u32, *mut u32, *const Address) -> i32;
+type SendExFn = unsafe extern "C" fn(
+    Handle,
+    *const c_void,
+    u32,
+    *mut u32,
+    u64,
+    *const Address,
+    u32,
+    *mut c_void,
+) -> i32;
+type SetParamFn = unsafe extern "C" fn(Handle, i32, u64) -> i32;
 type ShutdownFn = unsafe extern "C" fn(Handle, i32) -> i32;
 type CloseFn = unsafe extern "C" fn(Handle) -> i32;
 type CompileFn =
@@ -94,6 +130,8 @@ pub struct Library {
     open: OpenFn,
     recv: RecvFn,
     send: SendFn,
+    send_ex: SendExFn,
+    set_param: SetParamFn,
     shutdown: ShutdownFn,
     close: CloseFn,
     compile: CompileFn,
@@ -213,6 +251,8 @@ impl Library {
             let open = *lib.get::<OpenFn>(b"WinDivertOpen\0").map_err(err)?;
             let recv = *lib.get::<RecvFn>(b"WinDivertRecv\0").map_err(err)?;
             let send = *lib.get::<SendFn>(b"WinDivertSend\0").map_err(err)?;
+            let send_ex = *lib.get::<SendExFn>(b"WinDivertSendEx\0").map_err(err)?;
+            let set_param = *lib.get::<SetParamFn>(b"WinDivertSetParam\0").map_err(err)?;
             let shutdown = *lib.get::<ShutdownFn>(b"WinDivertShutdown\0").map_err(err)?;
             let close = *lib.get::<CloseFn>(b"WinDivertClose\0").map_err(err)?;
             let compile = *lib
@@ -222,6 +262,8 @@ impl Library {
                 open,
                 recv,
                 send,
+                send_ex,
+                set_param,
                 shutdown,
                 close,
                 compile,
@@ -343,11 +385,70 @@ impl WinDivert {
         Ok(())
     }
 
+    /// Sends several packets, in order, with as few driver calls as possible
+    /// (`WinDivertSendEx` batches of up to [`BATCH_MAX`]). All use `addr`.
+    pub fn send_batch(&self, packets: &[Vec<u8>], addr: &Address) -> io::Result<()> {
+        match packets {
+            [] => Ok(()),
+            [one] => self.send(one, addr),
+            _ => {
+                let mut buf = Vec::new();
+                for chunk in packets.chunks(BATCH_MAX) {
+                    let (data, addrs) = batch(chunk, addr, &mut buf);
+                    let mut sent: u32 = 0;
+                    // SAFETY: `data` holds the packets back to back and
+                    // `addrs` one address per packet; both outlive the
+                    // synchronous call (no OVERLAPPED).
+                    let ok = unsafe {
+                        (self.lib.send_ex)(
+                            self.handle,
+                            data.as_ptr().cast(),
+                            data.len() as u32,
+                            &mut sent,
+                            0,
+                            addrs.as_ptr(),
+                            std::mem::size_of_val(addrs.as_slice()) as u32,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Changes a driver queue setting; values above the maximum are capped.
+    pub fn set_param(&self, param: Param, value: u64) -> io::Result<()> {
+        // SAFETY: plain value call on a valid handle.
+        let ok = unsafe { (self.lib.set_param)(self.handle, param as i32, value.min(param.max())) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Stops the handle; a blocked `recv` returns with an error.
     pub fn shutdown(&self) {
         // SAFETY: handle is valid until drop.
         unsafe { (self.lib.shutdown)(self.handle, SHUTDOWN_BOTH) };
     }
+}
+
+/// Packs `packets` back to back into `buf` (reused between calls) and
+/// returns it with one copy of `addr` per packet.
+fn batch<'a>(
+    packets: &[Vec<u8>],
+    addr: &Address,
+    buf: &'a mut Vec<u8>,
+) -> (&'a [u8], Vec<Address>) {
+    buf.clear();
+    for p in packets {
+        buf.extend_from_slice(p);
+    }
+    (buf.as_slice(), vec![*addr; packets.len()])
 }
 
 impl Drop for WinDivert {
@@ -390,6 +491,21 @@ mod tests {
         .to_string();
         assert!(msg.contains("WinDivert64.sys") && msg.contains(DOWNLOAD_URL));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batches_are_packed_back_to_back() {
+        let mut a = Address::default();
+        a.set_outbound(true);
+        let mut buf = Vec::new();
+        let pkts = vec![vec![1u8, 2, 3], vec![4], vec![5, 6]];
+        let (data, addrs) = batch(&pkts, &a, &mut buf);
+        assert_eq!(data, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(addrs.len(), 3);
+        assert!(addrs.iter().all(Address::outbound));
+        assert_eq!(std::mem::size_of_val(addrs.as_slice()), 3 * 80);
+        assert_eq!(Param::QueueLength.max(), 16_384);
+        assert_eq!(Param::QueueSize as i32, 2);
     }
 
     #[test]

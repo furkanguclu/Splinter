@@ -53,7 +53,7 @@ with a focus on being **dead simple** (one toggle) and **safe for games** (game 
 - **IPv6.** Packets with IPv6 extension headers are handled, `splinter test -6` and the finder test IPv6 too, and DNS-over-HTTPS falls back to IPv6 resolvers.
 - **Encrypted DNS for the whole system, cached and raced.** Every DNS query is answered over HTTPS (Cloudflare, Google or Quad9, whichever responds fastest), cached in memory for its TTL, with a plain-DNS fallback.
 - **Discord, including voice.** Also handles QUIC v1/v2 (HTTP/3) and Discord's voice connection setup.
-- **Game safe.** Only a handful of specific packets are ever inspected; all other traffic stays in the kernel.
+- **Game safe.** Only a handful of specific outbound packets are ever inspected. With the default settings no incoming packet is captured at all, game UDP on other ports is never looked at, and the packet thread runs at high priority with a large driver queue, so there is no added loss or jitter.
 - **Site tester.** `splinter test` shows which sites are blocked right now.
 - **Single exe.** Plus the WinDivert driver files next to it. Nothing to install system-wide except the optional service.
 
@@ -205,10 +205,13 @@ Splinter only ever looks at:
 - incoming SYN-ACKs from those ports, only when *auto TTL* is used (they are passed on unchanged),
 - outgoing DNS queries (UDP 53),
 - the first QUIC packet of a connection (UDP 443),
-- Discord's 74-byte voice "IP discovery" packet.
+- Discord's 74-byte voice "IP discovery" packet, only to voice server ports (50000 and up).
 
 All other traffic, including all game traffic, is never copied out of the kernel, so latency is unaffected, and
-local network traffic is ignored completely.
+local network traffic is ignored completely. With the default settings the driver filter starts with `outbound`:
+no incoming packet is captured at all (only *auto TTL*, plain DNS redirect and `tlsrec` need some). The packet
+thread runs at high priority with a large driver queue, and network changes are detected from Windows
+notifications instead of periodic checks.
 
 Splinter loads the WinDivert driver, like GoodbyeDPI and zapret do. **Some anti-cheat systems may refuse to run
 while a packet driver is loaded, and their behaviour can change with updates.** If a game complains, turn

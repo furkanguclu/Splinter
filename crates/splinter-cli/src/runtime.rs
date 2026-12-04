@@ -4,7 +4,7 @@ use crate::doh::DohClient;
 use anyhow::{Context, Result};
 use splinter_core::engine::{dns_reply_packet, udp_payload};
 use splinter_core::{filter, Direction, Engine, Stats, Strategy, Verdict};
-use splinter_windivert::{Address, Library, WinDivert, FLAG_DROP, LAYER_NETWORK};
+use splinter_windivert::{Address, Library, Param, WinDivert, FLAG_DROP, LAYER_NETWORK};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,12 @@ const DOH_STALE: std::time::Duration = std::time::Duration::from_secs(3);
 /// Consecutive receive errors after which the engine gives up (the driver
 /// was probably unloaded or the handle broke); the service then restarts it.
 const MAX_RECV_ERRORS: u32 = 200;
+/// Driver queue for the main handle. Bigger than WinDivert's defaults
+/// (4096 packets / 4 MiB) so a burst (a page load, a game patch download
+/// with `tlsrec`) waits in the queue instead of being dropped while the
+/// packet thread catches up.
+const QUEUE_LENGTH: u64 = 8192;
+const QUEUE_SIZE: u64 = 16 * 1024 * 1024;
 
 type DnsJob = (Vec<u8>, Address, Instant);
 
@@ -73,6 +79,22 @@ impl Runner {
             filter::main_filter(&strategy).context("nothing to do: every technique is disabled")?;
         let lib = Library::load()?;
         let divert = Arc::new(WinDivert::open(&lib, &main_filter, LAYER_NETWORK, 0, 0)?);
+        for (param, value) in [
+            (Param::QueueLength, QUEUE_LENGTH),
+            (Param::QueueSize, QUEUE_SIZE),
+        ] {
+            if let Err(e) = divert.set_param(param, value) {
+                log::debug!("could not set WinDivert {param:?}: {e}");
+            }
+        }
+        log::debug!(
+            "capturing {} packets",
+            if filter::needs_inbound(&strategy) {
+                "outbound and some inbound"
+            } else {
+                "outbound only"
+            }
+        );
         let quic = if strategy.block_quic {
             Some(WinDivert::open(
                 &lib,
@@ -185,6 +207,25 @@ fn start_doh_workers(strategy: &Strategy, divert: &Arc<WinDivert>) -> mpsc::Sync
     tx
 }
 
+/// Every captured packet waits for this thread, so it must not lose the CPU
+/// to background work: a late packet is jitter in a game or a call.
+#[cfg(windows)]
+fn raise_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    // SAFETY: GetCurrentThread returns a pseudo-handle valid for this call.
+    if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } == 0 {
+        log::debug!(
+            "could not raise the packet thread priority: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_thread_priority() {}
+
 fn packet_loop(
     divert: &WinDivert,
     running: &AtomicBool,
@@ -192,6 +233,7 @@ fn packet_loop(
     stats: &Mutex<Stats>,
     doh_tx: Option<mpsc::SyncSender<DnsJob>>,
 ) {
+    raise_thread_priority();
     let mut buf = vec![0u8; PACKET_BUF];
     let mut n: u64 = 0;
     let mut errors: u32 = 0;
@@ -244,7 +286,7 @@ fn packet_loop(
             Verdict::Inject(packets) => {
                 let mut a = addr;
                 a.set_checksums_valid();
-                packets.iter().try_for_each(|p| divert.send(p, &a))
+                divert.send_batch(&packets, &a)
             }
         };
         if let Err(e) = result {

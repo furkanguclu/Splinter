@@ -6,10 +6,121 @@
 //! Nothing is sent: a connected UDP socket only asks the OS for a route.
 //! The Wi-Fi name comes from the native WLAN API (UTF-16, no subprocess),
 //! so names with Turkish letters stay intact.
+//!
+//! Nothing is polled while the network is quiet: Windows tells Splinter when
+//! an interface or an IP address changes (`NotifyIpInterfaceChange`,
+//! `NotifyUnicastIpAddressChange`), and only then is the network looked at
+//! again for a short while, until the change has settled.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Interface and address change notifications received so far.
+static EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// After a change notification, the network is checked on every poll for
+/// this long (DHCP, routes and Wi-Fi association take a few seconds).
+const SETTLE: Duration = Duration::from_secs(20);
+
+/// Registered change notifications; cancelled on drop.
+#[cfg(windows)]
+pub struct Subscription {
+    /// Notification handles (stored as integers so the watcher stays `Send`).
+    handles: Vec<usize>,
+}
+
+#[cfg(not(windows))]
+pub struct Subscription;
+
+#[cfg(windows)]
+mod notify {
+    use super::EVENTS;
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    };
+
+    // Both run on a system thread and only bump a counter.
+    /// # Safety
+    /// Called by Windows with valid (unused) arguments.
+    pub(super) unsafe extern "system" fn on_interface(
+        _ctx: *const c_void,
+        _row: *const MIB_IPINTERFACE_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// # Safety
+    /// Called by Windows with valid (unused) arguments.
+    pub(super) unsafe extern "system" fn on_address(
+        _ctx: *const c_void,
+        _row: *const MIB_UNICASTIPADDRESS_ROW,
+        _kind: MIB_NOTIFICATION_TYPE,
+    ) {
+        EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Asks Windows for interface and address change notifications.
+/// `None` if neither could be registered (the watcher then polls).
+#[cfg(windows)]
+pub fn subscribe() -> Option<Subscription> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+    let mut handles = Vec::new();
+    // SAFETY: the callbacks are plain functions that live for the whole
+    // program and only touch a static; the handles are cancelled on drop.
+    unsafe {
+        let mut h: HANDLE = null_mut();
+        let r =
+            NotifyIpInterfaceChange(AF_UNSPEC, Some(notify::on_interface), null(), false, &mut h);
+        if r == 0 && !h.is_null() {
+            handles.push(h as usize);
+        } else {
+            log::debug!("NotifyIpInterfaceChange failed: {r}");
+        }
+        let mut h: HANDLE = null_mut();
+        let r = NotifyUnicastIpAddressChange(
+            AF_UNSPEC,
+            Some(notify::on_address),
+            null(),
+            false,
+            &mut h,
+        );
+        if r == 0 && !h.is_null() {
+            handles.push(h as usize);
+        } else {
+            log::debug!("NotifyUnicastIpAddressChange failed: {r}");
+        }
+    }
+    (!handles.is_empty()).then_some(Subscription { handles })
+}
+
+#[cfg(not(windows))]
+pub fn subscribe() -> Option<Subscription> {
+    None
+}
+
+#[cfg(windows)]
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        use windows_sys::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
+        for &h in &self.handles {
+            // SAFETY: each handle came from a successful Notify* call and is
+            // cancelled exactly once.
+            unsafe { CancelMibChangeNotify2(h as _) };
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetId {
@@ -172,11 +283,18 @@ pub fn decode_ssid(raw: &[u8], profile: &[u16]) -> Option<String> {
     (!raw.is_empty()).then(|| String::from_utf8_lossy(raw).into_owned())
 }
 
-/// Debounced change detector. Call [`Watcher::poll`] every few seconds.
+/// Debounced change detector. Call [`Watcher::poll`] every few seconds; it
+/// only looks at the network after Windows reported a change.
 pub struct Watcher {
     current: Option<NetId>,
     quick: Option<String>,
     candidate: Option<(Option<String>, u8)>,
+    /// `None`: notifications unavailable, every poll checks the network.
+    sub: Option<Subscription>,
+    /// Notification count already acted on.
+    seen: u64,
+    /// Keep checking until then (a change is settling).
+    watch_until: Option<Instant>,
 }
 
 pub enum Change {
@@ -191,12 +309,20 @@ const STABLE_POLLS: u8 = 2;
 
 impl Watcher {
     pub fn new() -> Self {
+        let sub = subscribe();
+        if sub.is_none() {
+            log::warn!("network change notifications unavailable; checking every few seconds");
+        }
+        let seen = EVENTS.load(Ordering::Relaxed);
         let current = current();
         let quick = quick_key();
         Self {
             current,
             quick,
             candidate: None,
+            sub,
+            seen,
+            watch_until: None,
         }
     }
 
@@ -205,7 +331,27 @@ impl Watcher {
     }
 
     pub fn poll(&mut self) -> Option<Change> {
+        if !self.should_check(EVENTS.load(Ordering::Relaxed), Instant::now()) {
+            return None;
+        }
         self.poll_with(quick_key(), current)
+    }
+
+    /// True if the network should be looked at now: always without
+    /// notifications; otherwise while a reported change settles, or while a
+    /// new fingerprint still waits for confirmation.
+    fn should_check(&mut self, events: u64, now: Instant) -> bool {
+        if self.sub.is_none() {
+            return true;
+        }
+        if events != self.seen {
+            self.seen = events;
+            self.watch_until = Some(now + SETTLE);
+        }
+        if self.watch_until.is_some_and(|u| now >= u) {
+            self.watch_until = None;
+        }
+        self.watch_until.is_some() || self.candidate.is_some()
     }
 
     fn poll_with(
@@ -283,6 +429,9 @@ mod tests {
             current: Some(net("a")),
             quick: Some("qa".into()),
             candidate: None,
+            sub: None,
+            seen: 0,
+            watch_until: None,
         };
         assert!(w.poll_with(Some("qa".into()), || unreachable!()).is_none());
         // A new fingerprint must be seen twice.
@@ -310,5 +459,45 @@ mod tests {
             Some(Change::Joined(n)) => assert_eq!(n.key, "b2"),
             _ => panic!("expected Joined"),
         }
+    }
+
+    #[test]
+    fn checks_only_after_a_change_is_reported() {
+        let mut w = Watcher {
+            current: Some(net("a")),
+            quick: Some("qa".into()),
+            candidate: None,
+            sub: Some(test_subscription()),
+            seen: 7,
+            watch_until: None,
+        };
+        let t = Instant::now();
+        // Quiet network: nothing is looked at, however often we poll.
+        assert!(!w.should_check(7, t));
+        assert!(!w.should_check(7, t + Duration::from_secs(600)));
+        // A notification opens a settling window...
+        assert!(w.should_check(9, t));
+        assert!(w.should_check(9, t + SETTLE - Duration::from_secs(1)));
+        // ...which closes on its own.
+        assert!(!w.should_check(9, t + SETTLE));
+        // A fingerprint waiting for confirmation keeps checks going.
+        w.candidate = Some((Some("qb".into()), 1));
+        assert!(w.should_check(9, t + SETTLE * 2));
+        // Without notifications every poll checks (old behaviour).
+        w.sub = None;
+        w.candidate = None;
+        assert!(w.should_check(9, t));
+    }
+
+    #[cfg(windows)]
+    fn test_subscription() -> Subscription {
+        Subscription {
+            handles: Vec::new(),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn test_subscription() -> Subscription {
+        Subscription
     }
 }

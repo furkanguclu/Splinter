@@ -3,7 +3,18 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.3] - 2026-12-04
+
+### Changed
+- **No impact on games by default.** The WinDivert filter starts with `outbound` whenever no incoming packet is
+  needed (every preset except `autottl`, `turkey-plaindns` and `tlsrec`), so incoming game traffic never leaves the
+  kernel. Protocol, port and length tests come before the private-address range tests, and Discord's 74-byte voice
+  discovery rule only matches destination ports 50000 and up, so games' STUN/UDP packets are never captured.
+- Larger WinDivert queue (8192 packets / 16 MiB via `WinDivertSetParam`), crafted packets sent in one
+  `WinDivertSendEx` batch, and the packet thread runs at `THREAD_PRIORITY_HIGHEST`.
+- Network change detection is event driven (`NotifyIpInterfaceChange`, `NotifyUnicastIpAddressChange`): the
+  network is only checked for ~20 s after Windows reports a change, instead of opening a UDP socket every 3 s.
+  Falls back to the old polling if notifications cannot be registered.
 
 ## [0.2.2] - 2026-12-04
 
@@ -71,7 +82,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - First version: WinDivert packet loop, 2-byte reversed TCP split, TTL decoy, DNS redirect to a resolver on a
   non-standard port, `turkey` preset matching the GoodbyeDPI-Turkey setup.
 
-[Unreleased]: https://github.com/furkanguclu/Splinter/compare/v0.2.2...HEAD
+[0.2.3]: https://github.com/furkanguclu/Splinter/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/furkanguclu/Splinter/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/furkanguclu/Splinter/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/furkanguclu/Splinter/releases/tag/v0.2.0
